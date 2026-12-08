@@ -14,11 +14,12 @@ A native plugin manager dialog (`840×600` overlay) for Herdr that lists install
 - **Install & Discover view (`+ Install` mode):**
   - Repository install card with URL `Input` (`owner/repo`, `github.com/...`, `herdr.dev/mods/...`), `Install` button, checkbox to merge non-conflicting `keys.json` shortcuts, and an inline candidate picker when a repository contains multiple mods under `mods/`.
   - Community discovery card querying GitHub `topic:herdr-mod` with filter `Input`, `Load Community Mods` button, star counts, descriptions, `↗` external link, and one-click `Install`.
-- **Footer (`32px`):** Current task progress or last status message on the left, clickable `Auto-check: On/Off` toggle and `Esc to close` hint on the right.
+- **Footer (`32px`):** Current task progress or last status message on the left, clickable `Agent Sync: On/Off` pill, clickable `Auto-check: On/Off` pill, and `Esc to close` hint on the right.
 
 ## How it behaves
 
-- **Scanning & classification:** Reads `~/.config/herdr-app/installed.json` to mark shipped Herdr mods read-only, scans `~/.config/herdr-app/mods/` and `~/.config/herdr-app/data/modman/disabled/` (including symlinked mod directories), reads all `layouts/*.json` and `keys.json` for references, computes SHA-256 file hashes (ignoring `.git`, `node_modules`, `.DS_Store`, `jsconfig.json`, `*.d.ts`) to detect local edits, and inspects `.git` metadata on unlinked user mods so they can be adopted with one click.
+- **Scanning & classification:** Reads `~/.config/herdr-app/installed.json` to mark shipped Herdr mods read-only, scans `~/.config/herdr-app/mods/` and `~/.config/herdr-app/data/modman/disabled/` (including symlinked mod directories), reads all `layouts/*.json` and `keys.json` for references, computes SHA-256 file hashes (ignoring `.git`, `.modman.json`, `node_modules`, `.DS_Store`, `jsconfig.json`, `*.d.ts`) to detect local edits, inspects `.git` metadata on unlinked user mods for one-click `Adopt`, and automatically adopts any untracked enabled mod containing a valid `.modman.json` sidecar file.
+- **Agent integration (`AGENTS.local.md`):** Toggling `Agent Sync: On` writes a `<!-- modman:start --> ... <!-- modman:end -->` rule block to `~/.config/herdr-app/AGENTS.local.md` (preserving any existing personal notes) instructing coding agents to write `mods/<name>/.modman.json` (`repo`, `branch`, `subpath`, `sha`) whenever installing third-party mods from GitHub or `herdr.dev/mods`. Toggling it off or running `Uninstall Modman` removes only that managed block.
 - **Checking & updating:** Automatically checks tracked mods on startup when `Auto-check` is enabled and at least 1 hour has elapsed since the last check. Uses path-scoped GitHub commit queries for monorepo subpaths, `git ls-remote` for full repositories, and falls back to the GitHub REST API (`commits`, `trees`, `blobs`) whenever `git` is unavailable. Updating clones/downloads to `data/modman/tmp/`, validates with `herdr-app check` before touching live files, backs up the previous version to `data/modman/backups/<name>/`, and uses atomic directory swap + pre-saved state for self-updates and self-rollbacks so Herdr's hot-reload never interrupts completion. `Update All` updates enabled, non-shipped, non-symlink mods with available updates (running `modman` last) and skips mods with local edits unless individually force-updated. `Link Source` on non-git mods marks them `Needs Sync` until `Sync Latest` establishes a baseline commit.
 - **Disabling & enabling:** `Disable` checks personal `layouts/*.json` (never touching shipped layouts); if detaching the mod would remove a root block, pane/stack header, or the sole child of a container, it aborts with a clear message. Otherwise it stashes removed layout nodes and matching `keys.json` bindings in `data/modman/state.json`, moves the mod (or symlink record) to `data/modman/disabled/<name>/`, and updates the personal files. `Enable` reverses the process and runs `herdr-app check`.
 - **Deleting & self-uninstalling:** Permanently removes the mod from `mods/`, `disabled/`, and `backups/`, optionally detaches safe references from personal layouts and `keys.json`, and cleans `state.json`. `modman` prevents disabling itself, and supports self-uninstallation via `Uninstall Modman` (removing `mods/modman/`, optionally removing `data/modman/` when no disabled mods are stored, and closing the overlay automatically).
@@ -32,6 +33,7 @@ A native plugin manager dialog (`840×600` overlay) for Herdr that lists install
 - `mods/modman/sources.js`: URL/shorthand parsing (`owner/repo`, `github.com`, `git@github.com`, `herdr.dev/mods`), `.git` detection, `git ls-remote`, shallow `git clone`, GitHub compare/commits and `topic:herdr-mod` search via `fetch`.
 - `mods/modman/herdr-ops.js`: shipped registry parsing, layout tree & `keys.json` detach/restore helpers, mod scanning, `herdr-app check` runner, and lifecycle actions (`installModFromSource`, `updateMod`, `updateAllMods`, `rollbackMod`, `disableMod`, `enableMod`, `deleteMod`).
 - `keys.json`: `"global": { "cmd-shift-x": "mod.open:modman" }`.
+- `AGENTS.local.md`: append the `<!-- modman:start --> ... <!-- modman:end -->` rule block (and write `mods/modman/.modman.json` with this repo's source/SHA) when installing via a Herdr agent so future agent-installed mods auto-register with Modman.
 
 ## Watch out
 
@@ -43,7 +45,7 @@ A native plugin manager dialog (`840×600` overlay) for Herdr that lists install
 ## Done when
 
 - `herdr-app check ~/.config/herdr-app/mods/modman` exits `0`.
-- Opening `Manage Mods (Modman)` from the Command Palette or pressing `Cmd+Shift+X` opens the `840×600` Modman overlay showing installed and shipped mods.
+- Opening `Manage Mods (Modman)` from the Command Palette or pressing `Cmd+Shift+X` opens the `840×600` Modman overlay showing installed and shipped mods, with `Agent Sync: On` active in the footer when `AGENTS.local.md` contains the Modman block.
 - Linking or adopting a tracked mod and clicking `Check Updates` resolves its remote SHA and shows `Update` / `Update All (N)` when behind upstream.
 - `Disable` moves a user mod to `data/modman/disabled/` and `Enable` restores it along with its personal layout/key references.
 - Installing a repository from `+ Install` clones, validates with `herdr-app check`, and adds it to the `Installed` list.

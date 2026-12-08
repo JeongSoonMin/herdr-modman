@@ -11,11 +11,13 @@ import {
   deleteMod,
   disableMod,
   enableMod,
+  getAgentSyncStatus,
   installModFromSource,
   linkModSource,
   openFolderInOS,
   rollbackMod,
   scanAllMods,
+  setAgentSync,
   setAutoCheck,
   shouldAutoCheck,
   unlinkModSource,
@@ -63,6 +65,7 @@ export default class Modman extends View {
     this.discoverQuery = "";
     this.linkUrl = "";
     this.focusedInput = null;
+    this.agentSyncEnabled = false;
 
     this.busy = false;
     this.busyLabel = "";
@@ -134,9 +137,10 @@ export default class Modman extends View {
   }
 
   async reload() {
-    const res = await scanAllMods();
+    const [res, agentSync] = await Promise.all([scanAllMods(), getAgentSyncStatus()]);
     this.mods = res.mods;
     this.state = res.state;
+    this.agentSyncEnabled = agentSync;
     const visible = this.filteredMods();
     if (!visible.some((m) => m.name === this.selectedName)) {
       this.selectedName = visible[0]?.name ?? this.mods[0]?.name ?? null;
@@ -421,6 +425,19 @@ export default class Modman extends View {
       this.statusMessage = {
         level: "info",
         text: `Startup auto-check ${next ? "enabled (1h cooldown)" : "disabled"}.`,
+      };
+    });
+  }
+
+  onToggleAgentSync(cx) {
+    const next = !this.agentSyncEnabled;
+    this.runTask(cx, "Updating AGENTS.local.md…", async () => {
+      this.agentSyncEnabled = await setAgentSync(next);
+      this.statusMessage = {
+        level: "info",
+        text: this.agentSyncEnabled
+          ? "Agent Sync enabled in ~/.config/herdr-app/AGENTS.local.md."
+          : "Agent Sync rule removed from ~/.config/herdr-app/AGENTS.local.md.",
       };
     });
   }
@@ -915,7 +932,9 @@ export default class Modman extends View {
               t,
               "mm-del-clean-refs",
               deletePending.cleanRefs,
-              "Also remove layout blocks & keybindings",
+              deletePending.isSelf
+                ? "Also remove layout blocks, keybindings & AGENTS.local.md rule"
+                : "Also remove layout blocks & keybindings",
               (_e, cx) => {
                 this.confirmDelete = {
                   ...deletePending,
@@ -1441,6 +1460,23 @@ export default class Modman extends View {
       );
   }
 
+  footerPill(t, id, label, active, tooltip, onClick) {
+    return h_flex()
+      .id(id)
+      .px(7)
+      .h(20)
+      .items_center()
+      .rounded(4)
+      .bg(t.surface ?? t.hover)
+      .text_size(10.5)
+      .text_color(active ? t.foreground : t.dim)
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .tooltip(tooltip)
+      .on_click(onClick)
+      .child(label);
+  }
+
   renderFooter(t) {
     let statusText = "Ready";
     let statusColor = t.dim;
@@ -1473,23 +1509,27 @@ export default class Modman extends View {
       .child(
         h_flex()
           .flex_none()
-          .gap(10)
+          .gap(8)
           .items_center()
           .child(
-            h_flex()
-              .id("mm-autocheck-toggle")
-              .px(7)
-              .h(20)
-              .items_center()
-              .rounded(4)
-              .bg(t.surface ?? t.hover)
-              .text_size(10.5)
-              .text_color(autoCheckOn ? t.foreground : t.dim)
-              .cursor_pointer()
-              .hover((s) => s.bg(t.hover))
-              .tooltip("Check tracked mods automatically on open (1h cooldown)")
-              .on_click((_e, cx) => this.onToggleAutoCheck(cx))
-              .child(autoCheckOn ? "Auto-check: On" : "Auto-check: Off")
+            this.footerPill(
+              t,
+              "mm-agentsync-toggle",
+              this.agentSyncEnabled ? "Agent Sync: On" : "Agent Sync: Off",
+              this.agentSyncEnabled,
+              "Write Modman tracking rule to ~/.config/herdr-app/AGENTS.local.md so agents auto-register installed mods",
+              (_e, cx) => this.onToggleAgentSync(cx)
+            )
+          )
+          .child(
+            this.footerPill(
+              t,
+              "mm-autocheck-toggle",
+              autoCheckOn ? "Auto-check: On" : "Auto-check: Off",
+              autoCheckOn,
+              "Check tracked mods automatically on open (1h cooldown)",
+              (_e, cx) => this.onToggleAutoCheck(cx)
+            )
           )
           .child(div().text_size(11).text_color(t.dim).child("Esc to close"))
       );

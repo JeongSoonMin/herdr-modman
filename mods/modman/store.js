@@ -4,6 +4,7 @@ import { appHome, exec, readTextFile, window } from "herdr";
 
 export const IGNORED_NAMES = new Set([
   ".git",
+  ".modman.json",
   "node_modules",
   "jsconfig.json",
   "gpui-kit.d.ts",

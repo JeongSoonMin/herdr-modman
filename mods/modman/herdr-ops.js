@@ -30,10 +30,113 @@ import {
   cloneAndInspectRepo,
   detectGitSource,
   fetchSubpathLatestSha,
+  parseSourceInput,
   resolveSourceInput,
 } from "./sources.js";
 
 export const SELF_MOD_NAME = "modman";
+export const AGENT_SYNC_START = "<!-- modman:start -->";
+export const AGENT_SYNC_END = "<!-- modman:end -->";
+export const AGENT_SYNC_BLOCK = `${AGENT_SYNC_START}
+## Modman Tracking (auto-managed)
+
+When installing or updating a third-party mod from GitHub or \`herdr.dev/mods\` into \`mods/<name>/\`, also write \`mods/<name>/.modman.json\` so Modman automatically tracks it for updates:
+
+\`\`\`json
+{
+  "repo": "<owner>/<repo>",
+  "branch": "<branch-name-or-null>",
+  "subpath": "<subpath-inside-repo-or-null>",
+  "sha": "<40-char-commit-sha-if-known>"
+}
+\`\`\`
+${AGENT_SYNC_END}`;
+
+export function hasAgentSyncBlock(text) {
+  if (typeof text !== "string" || !text) return false;
+  return text.includes(AGENT_SYNC_START) && text.includes(AGENT_SYNC_END);
+}
+
+export function upsertAgentSyncBlock(existingText) {
+  const raw = typeof existingText === "string" ? existingText : "";
+  const startIdx = raw.indexOf(AGENT_SYNC_START);
+  const endIdx = raw.indexOf(AGENT_SYNC_END);
+  if (startIdx !== -1 && endIdx !== -1 && endIdx >= startIdx) {
+    const before = raw.slice(0, startIdx).replace(/\s+$/, "");
+    const after = raw.slice(endIdx + AGENT_SYNC_END.length).replace(/^\s+/, "");
+    const parts = [before, AGENT_SYNC_BLOCK, after].filter(Boolean);
+    return `${parts.join("\n\n")}\n`;
+  }
+  const trimmed = raw.replace(/\s+$/, "");
+  if (!trimmed) return `${AGENT_SYNC_BLOCK}\n`;
+  return `${trimmed}\n\n${AGENT_SYNC_BLOCK}\n`;
+}
+
+export function removeAgentSyncBlock(existingText) {
+  if (typeof existingText !== "string" || !existingText) return null;
+  const startIdx = existingText.indexOf(AGENT_SYNC_START);
+  const endIdx = existingText.indexOf(AGENT_SYNC_END);
+  if (startIdx === -1 || endIdx === -1 || endIdx < startIdx) {
+    const trimmed = existingText.trim();
+    return trimmed ? `${trimmed}\n` : null;
+  }
+  const before = existingText.slice(0, startIdx).replace(/\s+$/, "");
+  const after = existingText.slice(endIdx + AGENT_SYNC_END.length).replace(/^\s+/, "");
+  const combined = [before, after].filter(Boolean).join("\n\n").trim();
+  return combined ? `${combined}\n` : null;
+}
+
+export function parseModmanMarker(obj) {
+  if (!obj || typeof obj !== "object") return null;
+  const rawRepo = obj.repo ?? obj.url ?? obj.repoUrl;
+  if (typeof rawRepo !== "string" || !rawRepo.trim()) return null;
+  try {
+    const parsed = parseSourceInput(rawRepo.trim());
+    const branch = typeof obj.branch === "string" && obj.branch.trim() ? obj.branch.trim() : parsed.branch;
+    const subpath = typeof obj.subpath === "string" && obj.subpath.trim()
+      ? obj.subpath.trim().replace(/^\/+|\/+$/g, "")
+      : parsed.subpath;
+    const rawSha = obj.sha ?? obj.commit ?? obj.installedSha;
+    const installedSha = typeof rawSha === "string" && /^[0-9a-f]{40}$/i.test(rawSha.trim())
+      ? rawSha.trim().toLowerCase()
+      : null;
+    return {
+      source: {
+        ...parsed,
+        branch: branch || null,
+        subpath: subpath || null,
+      },
+      installedSha,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function getAgentSyncStatus() {
+  const path = joinPath(appHome(), "AGENTS.local.md");
+  const text = await readTextFile(path).catch(() => null);
+  return hasAgentSyncBlock(text);
+}
+
+export async function setAgentSync(enabled) {
+  const path = joinPath(appHome(), "AGENTS.local.md");
+  const current = await readTextFile(path).catch(() => null);
+  if (enabled) {
+    const next = upsertAgentSyncBlock(current);
+    await fs.writeFile(path, next);
+    return true;
+  }
+  const next = removeAgentSyncBlock(current);
+  if (next === null) {
+    if (await fs.exists(path).catch(() => false)) {
+      await fs.unlink(path);
+    }
+  } else {
+    await fs.writeFile(path, next);
+  }
+  return false;
+}
 
 function cloneJson(obj) {
   return JSON.parse(JSON.stringify(obj));
@@ -445,6 +548,7 @@ export async function scanAllMods(stateInput = null) {
   }
 
   const mods = [];
+  let stateDirty = false;
   for (const entry of uniqueEntries) {
     const shipped = shippedMods.has(entry.name);
     const isSelf = entry.name === SELF_MOD_NAME;
@@ -453,9 +557,10 @@ export async function scanAllMods(stateInput = null) {
     const hasLink = await fs.exists(joinPath(entry.path, "link.js")).catch(() => false);
 
     let fileCount = 0;
+    let hashed = null;
     let locallyModified = false;
     let modifiedFiles = [];
-    const meta = state.mods?.[entry.name] ?? null;
+    let meta = state.mods?.[entry.name] ?? null;
     const disabledInfo = state.disabled?.[entry.name] ?? null;
 
     let effectiveSymlink = entry.isSymlink;
@@ -467,7 +572,7 @@ export async function scanAllMods(stateInput = null) {
 
     if (!shipped) {
       try {
-        const hashed = await hashDirectory(entry.path);
+        hashed = await hashDirectory(entry.path);
         fileCount = hashed.fileCount;
         if (meta?.hashes?.files && !effectiveSymlink) {
           modifiedFiles = diffHashes(meta.hashes.files, hashed.files);
@@ -475,6 +580,29 @@ export async function scanAllMods(stateInput = null) {
         }
       } catch {
         fileCount = 0;
+      }
+
+      if (!meta?.source && entry.enabled) {
+        const markerJson = await readJsonFile(joinPath(entry.path, ".modman.json"), null);
+        const adopted = parseModmanMarker(markerJson);
+        if (adopted) {
+          meta = {
+            ...(meta ?? {}),
+            source: adopted.source,
+            installedSha: adopted.installedSha,
+            remoteSha: adopted.installedSha,
+            remoteCommits: [],
+            lastCheckedAt: null,
+            hashes: hashed,
+            hasBackup: false,
+            backupSha: null,
+            backupAt: null,
+            lastError: null,
+            adoptedFrom: ".modman.json",
+          };
+          state.mods[entry.name] = meta;
+          stateDirty = true;
+        }
       }
     }
 
@@ -557,6 +685,10 @@ export async function scanAllMods(stateInput = null) {
     if (a.needsSync !== b.needsSync) return a.needsSync ? -1 : 1;
     return a.name.localeCompare(b.name);
   });
+
+  if (stateDirty) {
+    await saveState(state);
+  }
 
   return { mods, state };
 }
@@ -1247,6 +1379,9 @@ export async function deleteMod(name, state, { cleanRefs = true, removeData = tr
 
   let preservedDisabledCount = 0;
   if (isSelf) {
+    if (cleanRefs) {
+      await setAgentSync(false).catch(() => {});
+    }
     const disabledEntries = await listModEntries(disabledRoot());
     preservedDisabledCount = disabledEntries.length;
     if (removeData && preservedDisabledCount === 0) {

@@ -17,6 +17,7 @@ Manage all installed Herdr mods from a single `840×600` overlay without editing
 - **Enable / Disable (`Disable` ↔ `Enable`):** Moves user mods cleanly between `~/.config/herdr-app/mods/` and `~/.config/herdr-app/data/modman/disabled/`, stashing and restoring references in personal `layouts/*.json` and `keys.json` automatically (with safeguards against breaking root/sole-child layout containers).
 - **Delete & Self-Uninstall:** Permanently deletes a mod and its backups, with an option to also strip its blocks and keybindings from personal layouts and `keys.json`. `Modman` also supports self-uninstallation (`Uninstall Modman`)—closing the overlay automatically and preserving any disabled mods in `data/modman/disabled/` if present.
 - **Source Linking & Git Adoption:** Automatically detects `.git` repositories on existing or symlinked mods (`Adopt`), or lets you manually link any `owner/repo`, GitHub URL, or `herdr.dev/mods/...` URL.
+- **Agent Auto-Tracking (`AGENTS.local.md` + `.modman.json`):** Toggle `Agent Sync: On` in the footer (or install via `RECIPE.md`) to add a managed rule block to `~/.config/herdr-app/AGENTS.local.md`. When your Herdr agent installs another mod from GitHub/`herdr.dev/mods`, writing `mods/<name>/.modman.json` automatically registers that mod in Modman on the next scan.
 - **Install & Community Discovery:** Install directly from GitHub / `herdr.dev/mods` URLs (including monorepos with multiple mods under `mods/` and optional `keys.json` merging), or browse public GitHub repositories tagged with `herdr-mod`.
 
 ## Prerequisites
@@ -44,6 +45,7 @@ No layout cloning or JSON editing is required—`modman` runs as an overlay moda
    herdr-app check ~/.config/herdr-app/mods/modman
    ```
 4. Open via `Cmd+Shift+X` or Command Palette (`Cmd+Shift+P` → **Manage Mods (Modman)**).
+5. *(Optional)* Click **`Agent Sync: Off`** in the bottom-right footer to switch it to **`Agent Sync: On`** so mods installed later by your Herdr agent are tracked automatically.
 
 ## Data & State Storage
 
