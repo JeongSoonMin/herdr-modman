@@ -2,6 +2,8 @@
 
 A native plugin manager dialog (`840×600` overlay) for Herdr that lists installed, disabled, and shipped mods, checks linked GitHub or `herdr.dev/mods` repositories for updates, updates all outdated mods or individual mods with automatic backup and `herdr-app check` verification, safely disables/enables mods while stashing layout and key references, deletes mods, and installs or discovers community mods.
 
+![Modman](preview.png)
+
 ## What you see
 
 - **Header (`46px`):** `Modman` title with live counters (`<active> active · <updates> updates · <disabled> disabled`) on the left, and action buttons on the right: `Check Updates`, `Update All` (highlighted in `solid` when updates > 0 and showing `Update All (<N>)`), `+ Install` / `Back to Mods` toggle, and `×` close button.

@@ -4,6 +4,8 @@ Native plugin (mod) manager overlay for [Herdr](https://herdr.dev) (`modman`).
 
 Manage all installed Herdr mods from a single `840×600` overlay without editing layout files—list installed & built-in mods, check for upstream updates, update individual mods or all outdated mods at once, enable/disable mods safely, delete mods, and install or discover community mods.
 
+![Modman](preview.png)
+
 ## Features
 
 - **Installed Mods Overview:** Lists user mods, disabled mods, and built-in (shipped) mods with status badges (`Update`, `Modified`, `Disabled`, `Shipped`, `Symlink`), search, and filter tabs (`Installed`, `Updates`, `Disabled`, `Shipped`, `All`).
