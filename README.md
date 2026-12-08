@@ -1,0 +1,60 @@
+# herdr-modman
+
+Native plugin (mod) manager overlay for [Herdr](https://herdr.dev) (`modman`).
+
+Manage all installed Herdr mods from a single `840×600` overlay without editing layout files—list installed & built-in mods, check for upstream updates, update individual mods or all outdated mods at once, enable/disable mods safely, delete mods, and install or discover community mods.
+
+## Features
+
+- **Installed Mods Overview:** Lists user mods, disabled mods, and built-in (shipped) mods with status badges (`Update`, `Modified`, `Disabled`, `Shipped`, `Symlink`), search, and filter tabs (`Installed`, `Updates`, `Disabled`, `Shipped`, `All`).
+- **Update All & Individual Update:** Checks linked GitHub / `herdr.dev/mods` repositories via `git ls-remote`, previews incoming commit summaries, and updates either a single mod or only the enabled mods that actually have updates (`Update All`).
+- **Safe Updates, Verification & Rollback:**
+  - Computes SHA-256 file hashes to detect local edits before overwriting (`Force Update` option if you want to overwrite anyway).
+  - Backs up the previous version before updating and automatically runs `herdr-app check`—if validation fails, it rolls back automatically.
+  - Supports manual one-click **Rollback** to the previous backup.
+- **Enable / Disable (`Disable` ↔ `Enable`):** Moves user mods cleanly between `~/.config/herdr-app/mods/` and `~/.config/herdr-app/data/modman/disabled/`, stashing and restoring references in personal `layouts/*.json` and `keys.json` automatically (with safeguards against breaking root/sole-child layout containers).
+- **Delete:** Permanently deletes a mod and its backups, with an option to also strip its blocks and keybindings from personal layouts and `keys.json`.
+- **Source Linking & Git Adoption:** Automatically detects `.git` repositories on existing or symlinked mods (`Adopt`), or lets you manually link any `owner/repo`, GitHub URL, or `herdr.dev/mods/...` URL.
+- **Install & Community Discovery:** Install directly from GitHub / `herdr.dev/mods` URLs (including monorepos with multiple mods under `mods/` and optional `keys.json` merging), or browse public GitHub repositories tagged with `herdr-mod`.
+
+## Prerequisites
+
+- `git` installed and available on `PATH`
+- `herdr-app` CLI (automatically linked at `~/.local/bin/herdr-app` by Herdr on macOS)
+
+## Quick Install (via Herdr Agent)
+
+Ask your agent inside Herdr:
+
+> Read `~/.config/herdr-app/AGENTS.md`, then install `https://github.com/JeongSoonMin/herdr-modman` using its `RECIPE.md`.
+
+## Manual Installation
+
+No layout cloning or JSON editing is required—`modman` runs as an overlay modal from the command palette or a global shortcut:
+
+1. Copy `mods/modman/` into `~/.config/herdr-app/mods/modman/`.
+2. *(Optional)* Merge `keys.json` into `~/.config/herdr-app/keys.json` to bind `Cmd+Shift+X` (use `ctrl-shift-x` on Linux/Windows):
+   ```json
+   "cmd-shift-x": "mod.open:modman"
+   ```
+3. Verify:
+   ```sh
+   herdr-app check ~/.config/herdr-app/mods/modman
+   ```
+4. Open via `Cmd+Shift+X` or Command Palette (`Cmd+Shift+P` → **Manage Mods (Modman)**).
+
+## Data & State Storage
+
+All metadata, disabled mod archives, and update backups live inside Herdr's standard mod data directory:
+
+- `~/.config/herdr-app/data/modman/state.json` — source links, commit SHAs, file hashes, stashed layout/key references
+- `~/.config/herdr-app/data/modman/disabled/<name>/` — disabled mods
+- `~/.config/herdr-app/data/modman/backups/<name>/` — previous version snapshot created before updates
+
+## Publishing to Herdr Gallery
+
+To list this mod on `herdr.dev/mods`, push this repository to a public GitHub repo and add the repository topic `herdr-mod`.
+
+## License
+
+Licensed under the [MIT License](LICENSE).

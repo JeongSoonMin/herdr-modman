@@ -1,0 +1,5 @@
+{
+  "global": {
+    "cmd-shift-x": "mod.open:modman"
+  }
+}

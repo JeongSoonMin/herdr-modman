@@ -1,0 +1,1371 @@
+import { View, div } from "gpui-kit";
+import { h_flex, v_flex, InputState, Input } from "gpui-base";
+import { checking, closeOverlay, props, theme } from "herdr";
+import { defaultState } from "./store.js";
+import { discoverCommunityMods } from "./sources.js";
+import {
+  adoptDetectedGit,
+  checkModHealth,
+  checkUpdatesForMods,
+  deleteMod,
+  disableMod,
+  enableMod,
+  installModFromSource,
+  linkModSource,
+  rollbackMod,
+  scanAllMods,
+  unlinkModSource,
+  updateAllMods,
+  updateMod,
+} from "./herdr-ops.js";
+
+function shortSha(sha) {
+  return sha ? String(sha).slice(0, 7) : "–";
+}
+
+function formatAgo(ms) {
+  if (!ms) return "never";
+  const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (sec < 60) return `${sec}s ago`;
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h ago`;
+  return `${Math.floor(sec / 86400)}d ago`;
+}
+
+function formatKeyAction(action) {
+  if (typeof action === "string") return action;
+  if (action && typeof action === "object") {
+    const args = action.args ? ` ${JSON.stringify(action.args)}` : "";
+    return `${action.command ?? ""}${args}`;
+  }
+  return String(action ?? "");
+}
+
+export default class Modman extends View {
+  init(_props, cx) {
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+
+    this.state = defaultState();
+    this.mods = [];
+    this.selectedName = null;
+    this.filterTab = "installed";
+    this.searchQuery = "";
+    this.installMode = false;
+    this.installUrl = "";
+    this.installMergeKeys = true;
+    this.installCandidates = null;
+    this.discoverResults = null;
+    this.discoverQuery = "";
+    this.linkUrl = "";
+    this.focusedInput = null;
+
+    this.busy = false;
+    this.busyLabel = "";
+    this.statusMessage = null;
+    this.confirmDelete = null;
+    this.pendingForceUpdate = null;
+    this.lastCheckByMod = {};
+
+    this.searchInput = InputState.new({ placeholder: "Search mods, repos, layouts..." });
+    this.searchInput.on("change", (_e, cx) => {
+      this.searchQuery = this.searchInput.value();
+      cx.notify();
+    });
+    this.searchInput.on("focus", (_e, cx) => { this.focusedInput = "search"; cx.notify(); });
+    this.searchInput.on("blur", (_e, cx) => { if (this.focusedInput === "search") this.focusedInput = null; cx.notify(); });
+
+    this.installInput = InputState.new({ placeholder: "owner/repo, github.com/..., or herdr.dev/mods/..." });
+    this.installInput.on("change", (_e, cx) => {
+      this.installUrl = this.installInput.value();
+      cx.notify();
+    });
+    this.installInput.on("submit", (_e, cx) => this.onInstall(cx));
+    this.installInput.on("focus", (_e, cx) => { this.focusedInput = "install"; cx.notify(); });
+    this.installInput.on("blur", (_e, cx) => { if (this.focusedInput === "install") this.focusedInput = null; cx.notify(); });
+
+    this.discoverInput = InputState.new({ placeholder: "Filter topic:herdr-mod repositories..." });
+    this.discoverInput.on("change", (_e, cx) => {
+      this.discoverQuery = this.discoverInput.value();
+      cx.notify();
+    });
+    this.discoverInput.on("submit", (_e, cx) => this.onDiscover(cx));
+    this.discoverInput.on("focus", (_e, cx) => { this.focusedInput = "discover"; cx.notify(); });
+    this.discoverInput.on("blur", (_e, cx) => { if (this.focusedInput === "discover") this.focusedInput = null; cx.notify(); });
+
+    this.linkInput = InputState.new({ placeholder: "owner/repo, github.com/..., or herdr.dev/mods/..." });
+    this.linkInput.on("change", (_e, cx) => {
+      this.linkUrl = this.linkInput.value();
+      cx.notify();
+    });
+    this.linkInput.on("focus", (_e, cx) => { this.focusedInput = "link"; cx.notify(); });
+    this.linkInput.on("blur", (_e, cx) => { if (this.focusedInput === "link") this.focusedInput = null; cx.notify(); });
+
+    if (checking()) return;
+
+    this.runTask(cx, "Scanning mods…", async () => {
+      await this.reload();
+    });
+  }
+
+  async close() {
+    for (const inp of [this.searchInput, this.installInput, this.discoverInput, this.linkInput]) {
+      try { inp?.release(); } catch {}
+    }
+  }
+
+  async reload() {
+    const res = await scanAllMods();
+    this.mods = res.mods;
+    this.state = res.state;
+    const visible = this.filteredMods();
+    if (!visible.some((m) => m.name === this.selectedName)) {
+      this.selectedName = visible[0]?.name ?? this.mods[0]?.name ?? null;
+    }
+  }
+
+  runTask(cx, label, fn) {
+    if (this.busy) return;
+    this.busy = true;
+    this.busyLabel = label;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await fn(cx);
+      } catch (err) {
+        this.statusMessage = {
+          level: "error",
+          text: String(err?.message ?? err ?? "Operation failed"),
+        };
+      } finally {
+        this.busy = false;
+        this.busyLabel = "";
+        cx.notify();
+      }
+    });
+  }
+
+  filteredMods() {
+    const q = this.searchQuery.trim().toLowerCase();
+    return this.mods.filter((m) => {
+      if (this.filterTab === "installed" && (m.shipped || !m.enabled)) return false;
+      if (this.filterTab === "updates" && (m.shipped || !m.hasUpdate)) return false;
+      if (this.filterTab === "disabled" && (m.shipped || m.enabled)) return false;
+      if (this.filterTab === "shipped" && !m.shipped) return false;
+      if (!q) return true;
+      const repo = m.meta?.source ? `${m.meta.source.owner ?? ""}/${m.meta.source.repo ?? ""}` : "";
+      const lays = m.references.layouts.map((l) => l.layout).join(" ");
+      return `${m.name} ${repo} ${lays}`.toLowerCase().includes(q);
+    });
+  }
+
+  counts() {
+    let installed = 0;
+    let updates = 0;
+    let disabled = 0;
+    let shipped = 0;
+    for (const m of this.mods) {
+      if (m.shipped) {
+        shipped += 1;
+      } else {
+        if (m.enabled) installed += 1;
+        else disabled += 1;
+        if (m.hasUpdate && m.enabled) updates += 1;
+      }
+    }
+    return { installed, updates, disabled, shipped, all: this.mods.length };
+  }
+
+  onCheckAllUpdates(cx) {
+    this.runTask(cx, "Checking updates…", async () => {
+      const res = await checkUpdatesForMods(this.mods, this.state, (name, i, total) => {
+        this.busyLabel = `Checking ${name} (${i}/${total})…`;
+        cx.notify();
+      });
+      await this.reload();
+      this.statusMessage = {
+        level: res.errors.length > 0 ? "warning" : "info",
+        text: `Checked ${res.checked} tracked mod(s): ${res.updatesFound} update(s) available` +
+          (res.errors.length > 0 ? `, ${res.errors.length} error(s)` : "."),
+      };
+    });
+  }
+
+  onUpdateAll(cx) {
+    this.runTask(cx, "Updating mods…", async () => {
+      const res = await updateAllMods(this.mods, this.state, (name, i, total) => {
+        this.busyLabel = `Updating ${name} (${i}/${total})…`;
+        cx.notify();
+      });
+      await this.reload();
+      const parts = [`Updated ${res.updated.length}`];
+      if (res.skippedModified.length > 0) {
+        parts.push(`skipped ${res.skippedModified.length} modified (${res.skippedModified.map((s) => s.name).join(", ")})`);
+      }
+      if (res.failed.length > 0) {
+        parts.push(`${res.failed.length} failed`);
+      }
+      this.statusMessage = {
+        level: res.failed.length > 0 || res.skippedModified.length > 0 ? "warning" : "success",
+        text: parts.join(" · "),
+      };
+    });
+  }
+
+  onCheckSingleUpdate(cx, mod) {
+    this.runTask(cx, `Checking ${mod.name}…`, async () => {
+      const res = await checkUpdatesForMods([mod], this.state);
+      await this.reload();
+      if (res.errors.length > 0) {
+        this.statusMessage = { level: "error", text: res.errors[0].error };
+      } else {
+        this.statusMessage = {
+          level: res.updatesFound > 0 ? "info" : "success",
+          text: res.updatesFound > 0 ? `Update available for "${mod.name}".` : `"${mod.name}" is up to date.`,
+        };
+      }
+    });
+  }
+
+  onUpdateSingle(cx, mod, force = false) {
+    this.runTask(cx, `Updating ${mod.name}…`, async () => {
+      const res = await updateMod(mod.name, this.state, { force });
+      if (res.needsForce) {
+        this.pendingForceUpdate = { name: mod.name, modifiedFiles: res.modifiedFiles };
+        this.statusMessage = {
+          level: "warning",
+          text: `"${mod.name}" has local edits. Review modified files and confirm Force Update if desired.`,
+        };
+        return;
+      }
+      this.pendingForceUpdate = null;
+      await this.reload();
+      if (!res.ok) {
+        this.statusMessage = { level: "error", text: res.error };
+      } else {
+        this.statusMessage = {
+          level: "success",
+          text: `Updated "${mod.name}" to ${shortSha(res.sha)}.`,
+        };
+      }
+    });
+  }
+
+  onRollback(cx, mod) {
+    this.runTask(cx, `Rolling back ${mod.name}…`, async () => {
+      const res = await rollbackMod(mod.name, this.state);
+      this.pendingForceUpdate = null;
+      await this.reload();
+      this.statusMessage = {
+        level: res.ok ? "info" : "warning",
+        text: res.ok ? `Rolled back "${mod.name}" to backup.` : `Rolled back "${mod.name}", check warning: ${res.health.output}`,
+      };
+    });
+  }
+
+  onToggleEnabled(cx, mod) {
+    const action = mod.enabled ? "Disabling" : "Enabling";
+    this.runTask(cx, `${action} ${mod.name}…`, async () => {
+      if (mod.enabled) {
+        await disableMod(mod.name, this.state);
+        await this.reload();
+        this.selectedName = mod.name;
+        this.statusMessage = { level: "info", text: `Disabled "${mod.name}".` };
+      } else {
+        const res = await enableMod(mod.name, this.state);
+        await this.reload();
+        this.selectedName = mod.name;
+        this.statusMessage = {
+          level: res.health.ok ? "success" : "warning",
+          text: res.health.ok
+            ? `Enabled "${mod.name}".`
+            : `Enabled "${mod.name}" with check warning: ${res.health.output}`,
+        };
+      }
+    });
+  }
+
+  onDeleteConfirmed(cx) {
+    const req = this.confirmDelete;
+    if (!req) return;
+    this.runTask(cx, `Deleting ${req.name}…`, async () => {
+      const res = await deleteMod(req.name, this.state, { cleanRefs: req.cleanRefs });
+      this.confirmDelete = null;
+      await this.reload();
+      this.statusMessage = {
+        level: res.unsafeLayouts.length > 0 ? "warning" : "info",
+        text: res.unsafeLayouts.length > 0
+          ? `Deleted "${req.name}". Manual layout check needed: ${res.unsafeLayouts.join("; ")}`
+          : `Deleted "${req.name}".`,
+      };
+    });
+  }
+
+  onCheckHealth(cx, mod) {
+    this.runTask(cx, `Checking ${mod.name}…`, async () => {
+      const res = await checkModHealth(mod.path);
+      this.lastCheckByMod[mod.name] = { ...res, at: Date.now() };
+      this.statusMessage = {
+        level: res.ok ? "success" : "error",
+        text: res.ok ? `${mod.name}: ${res.output}` : `${mod.name} check failed: ${res.output}`,
+      };
+    });
+  }
+
+  onAdoptGit(cx, mod) {
+    this.runTask(cx, `Linking ${mod.name}…`, async () => {
+      await adoptDetectedGit(mod.name, mod.detectedGit, this.state);
+      await this.reload();
+      this.statusMessage = { level: "success", text: `Adopted Git source for "${mod.name}".` };
+    });
+  }
+
+  onLinkSource(cx, mod) {
+    const raw = this.linkUrl.trim();
+    if (!raw) return;
+    this.runTask(cx, `Linking ${mod.name}…`, async () => {
+      await linkModSource(mod.name, raw, this.state);
+      this.linkUrl = "";
+      this.linkInput.set_value("");
+      await this.reload();
+      this.statusMessage = { level: "success", text: `Linked "${mod.name}" to ${raw}.` };
+    });
+  }
+
+  onUnlinkSource(cx, mod) {
+    this.runTask(cx, `Unlinking ${mod.name}…`, async () => {
+      await unlinkModSource(mod.name, this.state);
+      await this.reload();
+      this.statusMessage = { level: "info", text: `Unlinked source for "${mod.name}".` };
+    });
+  }
+
+  onInstall(cx, rawOverride = null, chosenSubpath = null) {
+    const raw = (rawOverride ?? this.installUrl).trim();
+    if (!raw) return;
+    this.runTask(cx, "Installing mod…", async () => {
+      const res = await installModFromSource(raw, this.state, {
+        chosenSubpath,
+        mergeKeys: this.installMergeKeys,
+      });
+      if (res.needsChoice) {
+        this.installCandidates = { raw, source: res.source, candidates: res.candidates };
+        this.statusMessage = {
+          level: "info",
+          text: `Repository contains ${res.candidates.length} mods. Choose one to install.`,
+        };
+        return;
+      }
+      this.installCandidates = null;
+      this.installUrl = "";
+      this.installInput.set_value("");
+      this.installMode = false;
+      this.filterTab = "installed";
+      await this.reload();
+      this.selectedName = res.name;
+      this.statusMessage = {
+        level: "success",
+        text: `Installed "${res.name}"` +
+          (res.keyConflicts?.length ? ` (${res.keyConflicts.length} key conflict(s) skipped)` : "."),
+      };
+    });
+  }
+
+  onDiscover(cx) {
+    this.runTask(cx, "Searching GitHub topic:herdr-mod…", async () => {
+      this.discoverResults = await discoverCommunityMods(this.discoverQuery);
+      this.statusMessage = {
+        level: "info",
+        text: `Found ${this.discoverResults.length} community repository(ies).`,
+      };
+    });
+  }
+
+  btn(t, id, label, onClick, { primary = false, danger = false, disabled = false, tooltip = null } = {}) {
+    const bg = danger
+      ? (t.ansi1 ?? t.blocked)
+      : primary
+        ? t.solid
+        : (t.raised ?? t.surface);
+    const fg = danger
+      ? (t.solid_foreground ?? t.foreground)
+      : primary
+        ? t.solid_foreground
+        : t.foreground;
+    const borderCol = danger
+      ? (t.ansi1 ?? t.blocked)
+      : primary
+        ? t.solid
+        : (t.input ?? t.border);
+
+    return h_flex()
+      .id(id)
+      .h(26)
+      .px(10)
+      .items_center()
+      .justify_center()
+      .rounded(6)
+      .border_1()
+      .border_color(borderCol)
+      .bg(bg)
+      .text_color(disabled ? t.dim : fg)
+      .text_size(11.5)
+      .font_medium()
+      .when(Boolean(tooltip), (el) => el.tooltip(tooltip))
+      .when(!disabled, (el) =>
+        el.cursor_pointer().hover((s) => s.opacity(0.86)).on_click(onClick)
+      )
+      .when(disabled, (el) => el.opacity(0.5))
+      .child(label);
+  }
+
+  badge(t, text, color, bg = null) {
+    return h_flex()
+      .px(6)
+      .h(17)
+      .items_center()
+      .rounded(4)
+      .bg(bg ?? (t.hover ?? t.surface))
+      .text_size(10)
+      .font_medium()
+      .text_color(color)
+      .child(text);
+  }
+
+  renderHeader(t, counts) {
+    const overlayId = props()?.overlay;
+    return h_flex()
+      .h(46)
+      .flex_none()
+      .px(14)
+      .items_center()
+      .justify_between()
+      .border_b(1)
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .gap(10)
+          .items_center()
+          .child(div().text_size(14.5).font_semibold().text_color(t.foreground).child("Modman"))
+          .child(
+            div()
+              .text_size(11.5)
+              .text_color(t.dim)
+              .child(`${counts.installed} active · ${counts.updates} updates · ${counts.disabled} disabled`)
+          )
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(
+            this.btn(t, "mm-check-all", "Check Updates", (_e, cx) => this.onCheckAllUpdates(cx), {
+              disabled: this.busy,
+              tooltip: "Check tracked repositories for new commits",
+            })
+          )
+          .child(
+            this.btn(
+              t,
+              "mm-update-all",
+              counts.updates > 0 ? `Update All (${counts.updates})` : "Update All",
+              (_e, cx) => this.onUpdateAll(cx),
+              {
+                primary: counts.updates > 0,
+                disabled: this.busy || counts.updates === 0,
+                tooltip: "Update all enabled mods that have upstream changes",
+              }
+            )
+          )
+          .child(
+            this.btn(
+              t,
+              "mm-toggle-install",
+              this.installMode ? "Back to Mods" : "+ Install",
+              (_e, cx) => {
+                this.installMode = !this.installMode;
+                this.installCandidates = null;
+                if (this.installMode) this.installInput.focus();
+                cx.notify();
+              },
+              { primary: !this.installMode && counts.updates === 0 }
+            )
+          )
+          .when(Boolean(overlayId), (el) =>
+            el.child(
+              h_flex()
+                .id("mm-close")
+                .w(26)
+                .h(26)
+                .items_center()
+                .justify_center()
+                .rounded(6)
+                .cursor_pointer()
+                .text_size(14)
+                .text_color(t.dim)
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click(() => closeOverlay(overlayId))
+                .child("×")
+            )
+          )
+      );
+  }
+
+  renderFilterBar(t, counts) {
+    const tabs = [
+      { id: "installed", label: `Installed (${counts.installed})` },
+      { id: "updates", label: `Updates (${counts.updates})` },
+      { id: "disabled", label: `Disabled (${counts.disabled})` },
+      { id: "shipped", label: `Shipped (${counts.shipped})` },
+      { id: "all", label: `All (${counts.all})` },
+    ];
+    return h_flex()
+      .h(40)
+      .flex_none()
+      .px(14)
+      .gap(10)
+      .items_center()
+      .justify_between()
+      .border_b(1)
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .gap(4)
+          .items_center()
+          .children(
+            tabs.map((tab) => {
+              const active = this.filterTab === tab.id;
+              return h_flex()
+                .id(`mm-tab-${tab.id}`)
+                .h(24)
+                .px(9)
+                .items_center()
+                .rounded(6)
+                .text_size(11.5)
+                .font_medium()
+                .cursor_pointer()
+                .bg(active ? t.selected : t.popover)
+                .text_color(active ? t.foreground : t.dim)
+                .hover((s) => s.bg(active ? t.selected : t.hover).text_color(t.foreground))
+                .on_click((_e, cx) => {
+                  this.filterTab = tab.id;
+                  const visible = this.filteredMods();
+                  if (!visible.some((m) => m.name === this.selectedName)) {
+                    this.selectedName = visible[0]?.name ?? null;
+                  }
+                  cx.notify();
+                })
+                .child(tab.label);
+            })
+          )
+      )
+      .child(
+        Input.new(this.searchInput)
+          .w(240)
+          .h(26)
+          .px(8)
+          .rounded(6)
+          .border_1()
+          .border_color(this.focusedInput === "search" ? t.accent : t.input)
+          .bg(t.background)
+          .text_size(11.5)
+          .text_color(t.foreground)
+      );
+  }
+
+  renderList(t, list) {
+    if (list.length === 0) {
+      return v_flex()
+        .id("mm-list-empty")
+        .w(280)
+        .flex_none()
+        .border_r(1)
+        .border_color(t.border)
+        .p(16)
+        .items_center()
+        .justify_center()
+        .child(div().text_size(12).text_color(t.dim).child("No matching mods."));
+    }
+
+    return v_flex()
+      .id("mm-list")
+      .w(280)
+      .flex_none()
+      .min_h(0)
+      .border_r(1)
+      .border_color(t.border)
+      .p(8)
+      .gap(3)
+      .overflow_y_scrollbar()
+      .children(
+        list.map((mod) => {
+          const selected = mod.name === this.selectedName;
+          const srcText = mod.shipped
+            ? "Built-in Herdr mod"
+            : mod.meta?.source
+              ? `${mod.meta.source.owner ?? ""}/${mod.meta.source.repo ?? mod.meta.source.repoUrl}`
+              : mod.detectedGit
+                ? "Git repo detected (unlinked)"
+                : `${mod.fileCount} file(s) · local`;
+
+          return v_flex()
+            .id(`mm-row-${mod.name}`)
+            .px(10)
+            .py(7)
+            .rounded(7)
+            .gap(3)
+            .cursor_pointer()
+            .bg(selected ? t.selected : t.popover)
+            .hover((s) => s.bg(selected ? t.selected : t.hover))
+            .on_click((_e, cx) => {
+              this.selectedName = mod.name;
+              this.confirmDelete = null;
+              this.pendingForceUpdate = null;
+              cx.notify();
+            })
+            .child(
+              h_flex()
+                .items_center()
+                .justify_between()
+                .gap(6)
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .truncate()
+                    .text_size(12.5)
+                    .font_semibold()
+                    .text_color(mod.enabled ? t.foreground : t.dim)
+                    .child(mod.name)
+                )
+                .child(
+                  h_flex()
+                    .gap(4)
+                    .flex_none()
+                    .when(mod.hasUpdate, (el) => el.child(this.badge(t, "Update", t.accent)))
+                    .when(mod.locallyModified, (el) => el.child(this.badge(t, "Modified", t.ansi3 ?? t.done)))
+                    .when(!mod.enabled, (el) => el.child(this.badge(t, "Disabled", t.dim)))
+                    .when(mod.shipped, (el) => el.child(this.badge(t, "Shipped", t.muted)))
+                    .when(mod.isSymlink, (el) => el.child(this.badge(t, "Symlink", t.ansi4 ?? t.accent)))
+                )
+            )
+            .child(
+              div()
+                .text_size(11)
+                .text_color(t.dim)
+                .truncate()
+                .child(srcText)
+            );
+        })
+      );
+  }
+
+  renderSectionCard(t, title, children, rightHeader = null) {
+    return v_flex()
+      .p(12)
+      .gap(8)
+      .rounded(8)
+      .border_1()
+      .border_color(t.border)
+      .bg(t.surface ?? t.raised)
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .child(div().text_size(11.5).font_semibold().text_color(t.muted).child(title))
+          .when(Boolean(rightHeader), (el) => el.child(rightHeader))
+      )
+      .children(children);
+  }
+
+  renderDetail(t, mod) {
+    if (!mod) {
+      return v_flex()
+        .id("mm-detail-empty")
+        .flex_1()
+        .min_h(0)
+        .items_center()
+        .justify_center()
+        .child(div().text_size(12.5).text_color(t.dim).child("Select a mod to inspect and manage."));
+    }
+
+    const meta = mod.meta;
+    const source = meta?.source ?? null;
+    const checkInfo = this.lastCheckByMod[mod.name] ?? null;
+    const forcePending = this.pendingForceUpdate?.name === mod.name ? this.pendingForceUpdate : null;
+    const deletePending = this.confirmDelete?.name === mod.name ? this.confirmDelete : null;
+
+    const shaDisplay = source
+      ? mod.hasUpdate
+        ? `${shortSha(meta.installedSha)} → ${shortSha(meta.remoteSha)}`
+        : shortSha(meta.installedSha)
+      : "untracked";
+
+    const actionButtons = [];
+    if (!mod.shipped) {
+      if (source && mod.enabled && !mod.isSymlink) {
+        if (mod.hasUpdate) {
+          actionButtons.push(
+            this.btn(t, "mm-act-update", "Update", (_e, cx) => this.onUpdateSingle(cx, mod, false), {
+              primary: true,
+              disabled: this.busy,
+            })
+          );
+        } else {
+          actionButtons.push(
+            this.btn(t, "mm-act-check-up", "Check Update", (_e, cx) => this.onCheckSingleUpdate(cx, mod), {
+              disabled: this.busy,
+            })
+          );
+        }
+      }
+      if (mod.enabled) {
+        actionButtons.push(
+          this.btn(t, "mm-act-health", "Check", (_e, cx) => this.onCheckHealth(cx, mod), {
+            disabled: this.busy,
+            tooltip: "Run herdr-app check on this mod",
+          })
+        );
+      }
+      if (!mod.isSelf) {
+        actionButtons.push(
+          this.btn(
+            t,
+            "mm-act-toggle",
+            mod.enabled ? "Disable" : "Enable",
+            (_e, cx) => this.onToggleEnabled(cx, mod),
+            { disabled: this.busy, primary: !mod.enabled }
+          )
+        );
+      }
+      if (mod.hasBackup && mod.enabled && !mod.isSymlink) {
+        actionButtons.push(
+          this.btn(t, "mm-act-rollback", "Rollback", (_e, cx) => this.onRollback(cx, mod), {
+            disabled: this.busy,
+            tooltip: `Restore backup (${shortSha(meta?.backupSha)})`,
+          })
+        );
+      }
+      if (!mod.isSelf) {
+        actionButtons.push(
+          this.btn(
+            t,
+            "mm-act-delete",
+            "Delete",
+            (_e, cx) => {
+              this.confirmDelete = { name: mod.name, cleanRefs: true };
+              cx.notify();
+            },
+            { danger: true, disabled: this.busy }
+          )
+        );
+      }
+    }
+
+    const cards = [];
+
+    if (deletePending) {
+      cards.push(
+        v_flex()
+          .p(12)
+          .gap(8)
+          .rounded(8)
+          .border_1()
+          .border_color(t.ansi1 ?? t.blocked)
+          .bg(t.surface ?? t.raised)
+          .child(
+            div()
+              .text_size(12.5)
+              .font_semibold()
+              .text_color(t.ansi1 ?? t.blocked)
+              .child(`Delete "${mod.name}"?`)
+          )
+          .child(
+            div()
+              .text_size(11.5)
+              .text_color(t.muted)
+              .child("This removes the mod files and backups permanently.")
+          )
+          .child(
+            h_flex()
+              .id("mm-del-clean-refs")
+              .gap(6)
+              .items_center()
+              .cursor_pointer()
+              .on_click((_e, cx) => {
+                this.confirmDelete = {
+                  ...deletePending,
+                  cleanRefs: !deletePending.cleanRefs,
+                };
+                cx.notify();
+              })
+              .child(
+                h_flex()
+                  .w(14)
+                  .h(14)
+                  .items_center()
+                  .justify_center()
+                  .rounded(3)
+                  .border_1()
+                  .border_color(deletePending.cleanRefs ? t.accent : t.input)
+                  .bg(deletePending.cleanRefs ? t.accent : t.background)
+                  .text_size(10)
+                  .text_color(t.accent_foreground ?? t.solid_foreground)
+                  .child(deletePending.cleanRefs ? "✓" : "")
+              )
+              .child(div().text_size(11.5).text_color(t.foreground).child("Also remove layout blocks & keybindings"))
+          )
+          .child(
+            h_flex()
+              .gap(8)
+              .justify_end()
+              .child(
+                this.btn(t, "mm-del-cancel", "Cancel", (_e, cx) => {
+                  this.confirmDelete = null;
+                  cx.notify();
+                })
+              )
+              .child(
+                this.btn(t, "mm-del-confirm", "Confirm Delete", (_e, cx) => this.onDeleteConfirmed(cx), {
+                  danger: true,
+                  disabled: this.busy,
+                })
+              )
+          )
+      );
+    }
+
+    if (forcePending) {
+      cards.push(
+        v_flex()
+          .p(12)
+          .gap(8)
+          .rounded(8)
+          .border_1()
+          .border_color(t.ansi3 ?? t.done)
+          .bg(t.surface ?? t.raised)
+          .child(
+            div()
+              .text_size(12.5)
+              .font_semibold()
+              .text_color(t.ansi3 ?? t.done)
+              .child("Local edits detected")
+          )
+          .child(
+            div()
+              .text_size(11.5)
+              .text_color(t.muted)
+              .child(`Modified files: ${forcePending.modifiedFiles.join(", ")}`)
+          )
+          .child(
+            h_flex()
+              .gap(8)
+              .justify_end()
+              .child(
+                this.btn(t, "mm-force-cancel", "Cancel", (_e, cx) => {
+                  this.pendingForceUpdate = null;
+                  cx.notify();
+                })
+              )
+              .child(
+                this.btn(
+                  t,
+                  "mm-force-go",
+                  "Force Update (keeps backup)",
+                  (_e, cx) => this.onUpdateSingle(cx, mod, true),
+                  { primary: true, disabled: this.busy }
+                )
+              )
+          )
+      );
+    } else if (mod.locallyModified) {
+      cards.push(
+        v_flex()
+          .p(10)
+          .gap(4)
+          .rounded(8)
+          .border_1()
+          .border_color(t.ansi3 ?? t.done)
+          .bg(t.surface ?? t.raised)
+          .child(
+            div()
+              .text_size(11.5)
+              .font_semibold()
+              .text_color(t.ansi3 ?? t.done)
+              .child(`Local changes in ${mod.modifiedFiles.length} file(s)`)
+          )
+          .child(
+            div()
+              .text_size(11)
+              .text_color(t.muted)
+              .child(mod.modifiedFiles.join(", "))
+          )
+      );
+    }
+
+    if (checkInfo) {
+      cards.push(
+        v_flex()
+          .p(10)
+          .gap(4)
+          .rounded(8)
+          .border_1()
+          .border_color(checkInfo.ok ? (t.ansi2 ?? t.done) : (t.ansi1 ?? t.blocked))
+          .bg(t.surface ?? t.raised)
+          .child(
+            div()
+              .text_size(11.5)
+              .font_semibold()
+              .text_color(checkInfo.ok ? (t.ansi2 ?? t.done) : (t.ansi1 ?? t.blocked))
+              .child(checkInfo.ok ? "herdr-app check passed" : "herdr-app check failed")
+          )
+          .child(div().text_size(11).text_color(t.muted).child(checkInfo.output))
+      );
+    }
+
+    // Source & Tracking card
+    if (mod.shipped) {
+      cards.push(
+        this.renderSectionCard(t, "Origin", [
+          div()
+            .text_size(11.5)
+            .text_color(t.muted)
+            .child("Shipped by Herdr (managed and replaced automatically on app startup)."),
+        ])
+      );
+    } else if (source) {
+      cards.push(
+        this.renderSectionCard(
+          t,
+          "Source & Tracking",
+          [
+            div().text_size(11.5).text_color(t.foreground).child(`Repo: ${source.webUrl || source.repoUrl}`),
+            div()
+              .text_size(11.5)
+              .text_color(t.muted)
+              .child(
+                `Branch: ${source.branch ?? "default"}` +
+                  (source.subpath ? ` · Subpath: ${source.subpath}` : "") +
+                  ` · Commit: ${shaDisplay}`
+              ),
+            div()
+              .text_size(11)
+              .text_color(t.dim)
+              .child(
+                `Last checked: ${formatAgo(meta.lastCheckedAt)}` +
+                  (meta.hasBackup ? ` · Backup: ${shortSha(meta.backupSha)} (${formatAgo(meta.backupAt)})` : "")
+              ),
+            meta.lastError
+              ? div().text_size(11).text_color(t.ansi1 ?? t.blocked).child(`Last error: ${meta.lastError}`)
+              : null,
+          ].filter(Boolean),
+          h_flex()
+            .gap(6)
+            .when(Boolean(source.webUrl), (el) =>
+              el.child(
+                this.btn(t, "mm-open-repo", "GitHub ↗", (_e, cx) => cx.open_url(source.webUrl))
+              )
+            )
+            .child(
+              this.btn(t, "mm-unlink", "Unlink", (_e, cx) => this.onUnlinkSource(cx, mod), {
+                disabled: this.busy,
+              })
+            )
+        )
+      );
+    } else {
+      cards.push(
+        this.renderSectionCard(t, "Source & Tracking", [
+          mod.detectedGit
+            ? h_flex()
+                .items_center()
+                .justify_between()
+                .gap(8)
+                .p(8)
+                .rounded(6)
+                .bg(t.background)
+                .child(
+                  v_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .gap(2)
+                    .child(div().text_size(11.5).font_medium().text_color(t.foreground).child("Git repository detected"))
+                    .child(
+                      div()
+                        .text_size(11)
+                        .text_color(t.dim)
+                        .truncate()
+                        .child(`${mod.detectedGit.source.webUrl || mod.detectedGit.source.repoUrl} (${shortSha(mod.detectedGit.sha)})`)
+                    )
+                )
+                .child(
+                  this.btn(t, "mm-adopt-git", "Adopt", (_e, cx) => this.onAdoptGit(cx, mod), {
+                    primary: true,
+                    disabled: this.busy,
+                  })
+                )
+            : div()
+                .text_size(11.5)
+                .text_color(t.dim)
+                .child("No upstream repository linked yet. Link one below to enable update checks."),
+          h_flex()
+            .gap(6)
+            .items_center()
+            .child(
+              Input.new(this.linkInput)
+                .flex_1()
+                .h(26)
+                .px(8)
+                .rounded(6)
+                .border_1()
+                .border_color(this.focusedInput === "link" ? t.accent : t.input)
+                .bg(t.background)
+                .text_size(11.5)
+                .text_color(t.foreground)
+            )
+            .child(
+              this.btn(t, "mm-link-btn", "Link Source", (_e, cx) => this.onLinkSource(cx, mod), {
+                disabled: this.busy || !this.linkUrl.trim(),
+              })
+            ),
+        ])
+      );
+    }
+
+    if (mod.hasUpdate && Array.isArray(meta?.remoteCommits) && meta.remoteCommits.length > 0) {
+      cards.push(
+        this.renderSectionCard(
+          t,
+          "Incoming Commits",
+          meta.remoteCommits.map((c, idx) =>
+            h_flex()
+              .id(`mm-commit-${idx}`)
+              .gap(8)
+              .items_center()
+              .text_size(11.5)
+              .child(div().flex_none().text_color(t.accent).child(c.sha))
+              .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(c.message))
+          )
+        )
+      );
+    }
+
+    // Usage & Metadata
+    const layoutText = mod.references.layouts.length
+      ? mod.references.layouts
+          .map((l) => `${l.layout}${l.shipped ? " (shipped)" : ""}`)
+          .join(", ")
+      : "None (palette / overlay / standalone)";
+
+    const keyLines = mod.references.keys.map((k) => `[${k.section}] ${k.chord} → ${formatKeyAction(k.action)}`);
+    const modJsonSummary = mod.modJson
+      ? `place: ${mod.modJson.place ?? "none"}` +
+        (mod.modJson.overlay ? ` · overlay: ${mod.modJson.overlay.width ?? "?"}×${mod.modJson.overlay.height ?? "?"}` : "") +
+        (Array.isArray(mod.modJson.palette) ? ` · palette: ${mod.modJson.palette.length}` : "") +
+        (Array.isArray(mod.modJson.link_handlers) ? ` · link rules: ${mod.modJson.link_handlers.length}` : "")
+      : "No mod.json";
+
+    cards.push(
+      this.renderSectionCard(t, "Details & References", [
+        div().text_size(11.5).text_color(t.foreground).child(`Manifest: ${modJsonSummary}`),
+        div().text_size(11.5).text_color(t.muted).child(`Layouts: ${layoutText}`),
+        keyLines.length > 0
+          ? div().text_size(11.5).text_color(t.muted).child(`Keybindings: ${keyLines.join(" · ")}`)
+          : div().text_size(11.5).text_color(t.dim).child("Keybindings: None"),
+        mod.isSymlink
+          ? div().text_size(11).text_color(t.ansi4 ?? t.accent).child(`Symlink → ${mod.symlinkTarget ?? "?"}`)
+          : null,
+        div().text_size(11).text_color(t.dim).child(`Path: ${mod.path}`),
+      ].filter(Boolean))
+    );
+
+    return v_flex()
+      .id("mm-detail-scroll")
+      .flex_1()
+      .min_h(0)
+      .min_w(0)
+      .p(14)
+      .gap(12)
+      .overflow_y_scrollbar()
+      .child(
+        v_flex()
+          .gap(8)
+          .child(
+            h_flex()
+              .items_center()
+              .justify_between()
+              .gap(8)
+              .child(
+                h_flex()
+                  .gap(8)
+                  .items_center()
+                  .child(div().text_size(17).font_semibold().text_color(t.foreground).child(mod.name))
+                  .when(mod.isSelf, (el) => el.child(this.badge(t, "Self", t.accent)))
+                  .when(mod.shipped, (el) => el.child(this.badge(t, "Shipped", t.muted)))
+                  .when(!mod.enabled, (el) => el.child(this.badge(t, "Disabled", t.dim)))
+                  .when(mod.hasUpdate, (el) => el.child(this.badge(t, "Update Available", t.accent)))
+              )
+              .child(div().text_size(11.5).text_color(t.dim).child(shaDisplay))
+          )
+          .when(actionButtons.length > 0, (el) =>
+            el.child(h_flex().gap(6).flex_wrap().children(actionButtons))
+          )
+      )
+      .children(cards);
+  }
+
+  renderInstallView(t) {
+    return v_flex()
+      .id("mm-install-scroll")
+      .flex_1()
+      .min_h(0)
+      .p(16)
+      .gap(14)
+      .overflow_y_scrollbar()
+      .child(
+        this.renderSectionCard(t, "Install from GitHub or herdr.dev/mods", [
+          h_flex()
+            .gap(8)
+            .items_center()
+            .child(
+              Input.new(this.installInput)
+                .flex_1()
+                .h(30)
+                .px(10)
+                .rounded(7)
+                .border_1()
+                .border_color(this.focusedInput === "install" ? t.accent : t.input)
+                .bg(t.background)
+                .text_size(12)
+                .text_color(t.foreground)
+            )
+            .child(
+              this.btn(t, "mm-install-go", "Install", (_e, cx) => this.onInstall(cx), {
+                primary: true,
+                disabled: this.busy || !this.installUrl.trim(),
+              })
+            ),
+          h_flex()
+            .id("mm-merge-keys-toggle")
+            .gap(6)
+            .items_center()
+            .cursor_pointer()
+            .on_click((_e, cx) => {
+              this.installMergeKeys = !this.installMergeKeys;
+              cx.notify();
+            })
+            .child(
+              h_flex()
+                .w(14)
+                .h(14)
+                .items_center()
+                .justify_center()
+                .rounded(3)
+                .border_1()
+                .border_color(this.installMergeKeys ? t.accent : t.input)
+                .bg(this.installMergeKeys ? t.accent : t.background)
+                .text_size(10)
+                .text_color(t.accent_foreground ?? t.solid_foreground)
+                .child(this.installMergeKeys ? "✓" : "")
+            )
+            .child(
+              div()
+                .text_size(11.5)
+                .text_color(t.muted)
+                .child("Merge non-conflicting shortcuts from repo keys.json if present")
+            ),
+          this.installCandidates
+            ? v_flex()
+                .pt(4)
+                .gap(6)
+                .child(
+                  div()
+                    .text_size(11.5)
+                    .font_semibold()
+                    .text_color(t.foreground)
+                    .child(`Select a mod from ${this.installCandidates.source.owner}/${this.installCandidates.source.repo}:`)
+                )
+                .children(
+                  this.installCandidates.candidates.map((cand) =>
+                    h_flex()
+                      .id(`mm-cand-${cand.name}`)
+                      .p(8)
+                      .rounded(6)
+                      .bg(t.background)
+                      .items_center()
+                      .justify_between()
+                      .child(
+                        v_flex()
+                          .gap(2)
+                          .child(div().text_size(12).font_semibold().text_color(t.foreground).child(cand.name))
+                          .child(div().text_size(11).text_color(t.dim).child(cand.subpath))
+                      )
+                      .child(
+                        this.btn(
+                          t,
+                          `mm-cand-install-${cand.name}`,
+                          "Install",
+                          (_e, cx) => this.onInstall(cx, this.installCandidates.raw, cand.subpath),
+                          { primary: true, disabled: this.busy }
+                        )
+                      )
+                  )
+                )
+            : null,
+        ].filter(Boolean))
+      )
+      .child(
+        this.renderSectionCard(
+          t,
+          "Discover Community Mods (GitHub topic:herdr-mod)",
+          [
+            h_flex()
+              .gap(8)
+              .items_center()
+              .child(
+                Input.new(this.discoverInput)
+                  .flex_1()
+                  .h(28)
+                  .px(10)
+                  .rounded(7)
+                  .border_1()
+                  .border_color(this.focusedInput === "discover" ? t.accent : t.input)
+                  .bg(t.background)
+                  .text_size(11.5)
+                  .text_color(t.foreground)
+              )
+              .child(
+                this.btn(t, "mm-discover-go", "Load Community Mods", (_e, cx) => this.onDiscover(cx), {
+                  disabled: this.busy,
+                })
+              ),
+            ...(this.discoverResults === null
+              ? [
+                  div()
+                    .text_size(11.5)
+                    .text_color(t.dim)
+                    .child("Click \"Load Community Mods\" to browse public GitHub repositories tagged with herdr-mod."),
+                ]
+              : this.discoverResults.length === 0
+                ? [div().text_size(11.5).text_color(t.dim).child("No repositories matched your filter.")]
+                : this.discoverResults.map((repo) =>
+                    h_flex()
+                      .id(`mm-disc-${repo.fullName}`)
+                      .p(9)
+                      .gap(10)
+                      .rounded(7)
+                      .bg(t.background)
+                      .items_center()
+                      .justify_between()
+                      .child(
+                        v_flex()
+                          .flex_1()
+                          .min_w(0)
+                          .gap(2)
+                          .child(
+                            h_flex()
+                              .gap(8)
+                              .items_center()
+                              .child(div().text_size(12).font_semibold().text_color(t.foreground).child(repo.fullName))
+                              .child(div().text_size(11).text_color(t.ansi3 ?? t.dim).child(`★ ${repo.stars}`))
+                          )
+                          .child(
+                            div()
+                              .text_size(11)
+                              .text_color(t.muted)
+                              .truncate()
+                              .child(repo.description || "No description")
+                          )
+                      )
+                      .child(
+                        h_flex()
+                          .gap(6)
+                          .flex_none()
+                          .child(
+                            this.btn(t, `mm-disc-open-${repo.fullName}`, "↗", (_e, cx) => cx.open_url(repo.htmlUrl))
+                          )
+                          .child(
+                            this.btn(
+                              t,
+                              `mm-disc-inst-${repo.fullName}`,
+                              "Install",
+                              (_e, cx) => this.onInstall(cx, repo.fullName),
+                              { primary: true, disabled: this.busy }
+                            )
+                          )
+                      )
+                  )),
+          ]
+        )
+      );
+  }
+
+  renderFooter(t) {
+    let statusText = "Ready";
+    let statusColor = t.dim;
+    if (this.busy) {
+      statusText = this.busyLabel || "Working…";
+      statusColor = t.accent;
+    } else if (this.statusMessage) {
+      statusText = this.statusMessage.text;
+      statusColor =
+        this.statusMessage.level === "error"
+          ? (t.ansi1 ?? t.blocked)
+          : this.statusMessage.level === "warning"
+            ? (t.ansi3 ?? t.done)
+            : this.statusMessage.level === "success"
+              ? (t.ansi2 ?? t.done)
+              : t.muted;
+    }
+
+    return h_flex()
+      .h(32)
+      .flex_none()
+      .px(14)
+      .gap(12)
+      .items_center()
+      .justify_between()
+      .border_t(1)
+      .border_color(t.border)
+      .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(statusColor).child(statusText))
+      .child(div().flex_none().text_size(11).text_color(t.dim).child("Esc to close"));
+  }
+
+  render() {
+    const t = theme();
+    const counts = this.counts();
+    const visible = this.filteredMods();
+    const selected = this.mods.find((m) => m.name === this.selectedName) ?? visible[0] ?? null;
+
+    return v_flex()
+      .id("modman-root")
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          if (this.confirmDelete) this.confirmDelete = null;
+          else if (this.pendingForceUpdate) this.pendingForceUpdate = null;
+          else if (this.installMode) this.installMode = false;
+          else closeOverlay(props()?.overlay);
+          cx.notify();
+          cx.stop_propagation();
+        }
+      })
+      .size_full()
+      .min_h(0)
+      .bg(t.popover)
+      .text_color(t.foreground)
+      .child(this.renderHeader(t, counts))
+      .when(!this.installMode, (el) => el.child(this.renderFilterBar(t, counts)))
+      .child(
+        this.installMode
+          ? this.renderInstallView(t)
+          : h_flex()
+              .flex_1()
+              .min_h(0)
+              .min_w(0)
+              .child(this.renderList(t, visible))
+              .child(this.renderDetail(t, selected))
+      )
+      .child(this.renderFooter(t));
+  }
+}

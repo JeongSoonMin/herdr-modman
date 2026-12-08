@@ -1,0 +1,1129 @@
+import * as fs from "fs/promises";
+import { appHome, exec, home, notify, readTextFile } from "herdr";
+import {
+  backupsRoot,
+  backupModDir,
+  copyDirRecursive,
+  diffHashes,
+  disabledRoot,
+  hasBackupDir,
+  hashDirectory,
+  isSymlinkPath,
+  joinPath,
+  loadState,
+  readJsonFile,
+  readSymlinkTarget,
+  removeDirRecursive,
+  restoreBackupDir,
+  saveState,
+  writeJsonFile,
+} from "./store.js";
+import {
+  checkRemoteUpdate,
+  cloneAndInspectRepo,
+  detectGitSource,
+  parseSourceInput,
+} from "./sources.js";
+
+export const SELF_MOD_NAME = "modman";
+
+function cloneJson(obj) {
+  return JSON.parse(JSON.stringify(obj));
+}
+
+function findNodeById(node, id) {
+  if (!node || typeof node !== "object") return null;
+  if (node.id === id) return node;
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) {
+      const found = findNodeById(child, id);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+export function findModReferencesInLayout(layoutObj, modName) {
+  const blockIds = [];
+  const rootFields = [];
+  let inLinkHandlers = false;
+  let hasUnsafePlacement = false;
+
+  if (!layoutObj || typeof layoutObj !== "object") {
+    return { blockIds, rootFields, inLinkHandlers, hasUnsafePlacement };
+  }
+
+  if (layoutObj.terminal_menu === modName) rootFields.push("terminal_menu");
+  if (layoutObj.toast === modName) rootFields.push("toast");
+  if (Array.isArray(layoutObj.link_handlers) && layoutObj.link_handlers.includes(modName)) {
+    inLinkHandlers = true;
+  }
+
+  function visit(node, isRoot) {
+    if (!node || typeof node !== "object") return;
+    if (node.type === "block" && node.content?.mod === modName) {
+      if (node.id) blockIds.push(node.id);
+      if (isRoot) hasUnsafePlacement = true;
+    }
+    if (node.content?.pane?.header?.content?.mod === modName) {
+      hasUnsafePlacement = true;
+    }
+    if (node.header && typeof node.header === "object" && node.header?.content?.mod === modName) {
+      hasUnsafePlacement = true;
+    }
+    if (Array.isArray(node.floating)) {
+      for (const fl of node.floating) {
+        if (fl?.content?.mod === modName && fl.id) {
+          blockIds.push(fl.id);
+        }
+      }
+    }
+    if (Array.isArray(node.children)) {
+      let matchingChildren = 0;
+      for (const child of node.children) {
+        if (child?.type === "block" && child.content?.mod === modName) {
+          matchingChildren += 1;
+        }
+        visit(child, false);
+      }
+      if (matchingChildren > 0 && matchingChildren >= node.children.length) {
+        hasUnsafePlacement = true;
+      }
+    }
+  }
+
+  visit(layoutObj, true);
+  return {
+    blockIds: [...new Set(blockIds)],
+    rootFields,
+    inLinkHandlers,
+    hasUnsafePlacement,
+  };
+}
+
+export function detachModFromLayout(layoutObj, modName) {
+  if (!layoutObj || typeof layoutObj !== "object") {
+    return { updatedLayout: layoutObj, removals: [], changed: false, unsafeReason: null };
+  }
+
+  const refs = findModReferencesInLayout(layoutObj, modName);
+  if (refs.hasUnsafePlacement) {
+    let unsafeReason = "Mod is in a required layout container and cannot be detached safely.";
+    if (layoutObj.type === "block" && layoutObj.content?.mod === modName) {
+      unsafeReason = "Mod is the root block of this layout.";
+    } else if (layoutObj.content?.pane?.header?.content?.mod === modName) {
+      unsafeReason = "Mod is used as a pane header.";
+    }
+    return { updatedLayout: layoutObj, removals: [], changed: false, unsafeReason };
+  }
+
+  const clone = cloneJson(layoutObj);
+  const removals = [];
+
+  for (const field of ["terminal_menu", "toast"]) {
+    if (clone[field] === modName) {
+      removals.push({ kind: "root_field", field, value: modName });
+      delete clone[field];
+    }
+  }
+
+  if (Array.isArray(clone.link_handlers)) {
+    const nextHandlers = [];
+    clone.link_handlers.forEach((entry, index) => {
+      if (entry === modName) {
+        removals.push({ kind: "link_handler", index, value: modName });
+      } else {
+        nextHandlers.push(entry);
+      }
+    });
+    clone.link_handlers = nextHandlers;
+  }
+
+  function stripNode(node) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node.floating)) {
+      const nextFloating = [];
+      node.floating.forEach((fl, index) => {
+        if (fl?.content?.mod === modName) {
+          removals.push({
+            kind: "floating",
+            parentId: node.id ?? null,
+            index,
+            node: cloneJson(fl),
+          });
+        } else {
+          nextFloating.push(fl);
+        }
+      });
+      node.floating = nextFloating;
+    }
+
+    if (Array.isArray(node.children)) {
+      const nextChildren = [];
+      node.children.forEach((child, index) => {
+        if (child?.type === "block" && child.content?.mod === modName) {
+          removals.push({
+            kind: "block",
+            parentId: node.id ?? null,
+            index,
+            node: cloneJson(child),
+          });
+        } else {
+          stripNode(child);
+          nextChildren.push(child);
+        }
+      });
+      if (nextChildren.length !== node.children.length) {
+        if (node.type === "stack" && node.active && !nextChildren.some((c) => c.id === node.active)) {
+          removals.push({
+            kind: "stack_active",
+            stackId: node.id ?? null,
+            value: node.active,
+          });
+          node.active = nextChildren[0]?.id ?? null;
+        }
+        node.children = nextChildren;
+      }
+    }
+  }
+
+  stripNode(clone);
+  return {
+    updatedLayout: clone,
+    removals,
+    changed: removals.length > 0,
+    unsafeReason: null,
+  };
+}
+
+export function restoreModToLayout(layoutObj, removals) {
+  if (!layoutObj || typeof layoutObj !== "object" || !Array.isArray(removals) || removals.length === 0) {
+    return { updatedLayout: layoutObj, changed: false };
+  }
+
+  const clone = cloneJson(layoutObj);
+  let changed = false;
+
+  for (const r of removals) {
+    if (r.kind === "root_field") {
+      if (clone[r.field] === undefined) {
+        clone[r.field] = r.value;
+        changed = true;
+      }
+    } else if (r.kind === "link_handler") {
+      if (!Array.isArray(clone.link_handlers)) clone.link_handlers = [];
+      if (!clone.link_handlers.includes(r.value)) {
+        const idx = Math.min(Math.max(0, r.index ?? clone.link_handlers.length), clone.link_handlers.length);
+        clone.link_handlers.splice(idx, 0, r.value);
+        changed = true;
+      }
+    } else if (r.kind === "block") {
+      const parent = r.parentId ? findNodeById(clone, r.parentId) : null;
+      if (parent && Array.isArray(parent.children)) {
+        const alreadyPresent = r.node?.id
+          ? parent.children.some((c) => c?.id === r.node.id)
+          : parent.children.some((c) => JSON.stringify(c) === JSON.stringify(r.node));
+        if (!alreadyPresent) {
+          const idx = Math.min(Math.max(0, r.index ?? parent.children.length), parent.children.length);
+          parent.children.splice(idx, 0, cloneJson(r.node));
+          changed = true;
+        }
+      }
+    } else if (r.kind === "floating") {
+      const parent = r.parentId ? findNodeById(clone, r.parentId) : null;
+      if (parent) {
+        if (!Array.isArray(parent.floating)) parent.floating = [];
+        const alreadyPresent = r.node?.id
+          ? parent.floating.some((c) => c?.id === r.node.id)
+          : parent.floating.some((c) => JSON.stringify(c) === JSON.stringify(r.node));
+        if (!alreadyPresent) {
+          const idx = Math.min(Math.max(0, r.index ?? parent.floating.length), parent.floating.length);
+          parent.floating.splice(idx, 0, cloneJson(r.node));
+          changed = true;
+        }
+      }
+    }
+  }
+
+  for (const r of removals) {
+    if (r.kind === "stack_active" && r.stackId) {
+      const stack = findNodeById(clone, r.stackId);
+      if (stack && Array.isArray(stack.children) && stack.children.some((c) => c.id === r.value)) {
+        stack.active = r.value;
+        changed = true;
+      }
+    }
+  }
+
+  return { updatedLayout: clone, changed };
+}
+
+function actionReferencesMod(action, modName, blockIds = []) {
+  const blockSet = new Set([modName, ...blockIds]);
+  if (typeof action === "string") {
+    if (action === `mod.open:${modName}`) return true;
+    if (action.startsWith(`${modName}.`)) return true;
+    for (const id of blockSet) {
+      if (
+        action === `layout.toggle:${id}` ||
+        action === `layout.show:${id}` ||
+        action === `layout.hide:${id}`
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (action && typeof action === "object") {
+    const cmd = String(action.command ?? "");
+    const args = action.args ?? {};
+    if (cmd === "mod.open" && args.name === modName) return true;
+    if (cmd.startsWith(`${modName}.`)) return true;
+    if (
+      (cmd === "layout.toggle" || cmd === "layout.show" || cmd === "layout.hide") &&
+      blockSet.has(args.id)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function extractModKeys(keysObj, modName, blockIds = []) {
+  if (!keysObj || typeof keysObj !== "object") {
+    return { updatedKeys: keysObj, stashedKeys: {}, changed: false };
+  }
+  const clone = cloneJson(keysObj);
+  const stashedKeys = {};
+  let changed = false;
+
+  for (const [section, bindings] of Object.entries(clone)) {
+    if (!bindings || typeof bindings !== "object" || Array.isArray(bindings)) continue;
+    for (const [chord, action] of Object.entries(bindings)) {
+      if (actionReferencesMod(action, modName, blockIds)) {
+        if (!stashedKeys[section]) stashedKeys[section] = {};
+        stashedKeys[section][chord] = cloneJson(action);
+        delete bindings[chord];
+        changed = true;
+      }
+    }
+    if (section !== "global" && Object.keys(bindings).length === 0) {
+      delete clone[section];
+    }
+  }
+
+  return { updatedKeys: clone, stashedKeys, changed };
+}
+
+export function restoreModKeys(keysObj, stashedKeys) {
+  const clone = keysObj && typeof keysObj === "object" ? cloneJson(keysObj) : {};
+  const skippedConflicts = [];
+  let changed = false;
+
+  for (const [section, bindings] of Object.entries(stashedKeys ?? {})) {
+    if (!bindings || typeof bindings !== "object") continue;
+    if (!clone[section] || typeof clone[section] !== "object") {
+      clone[section] = {};
+    }
+    for (const [chord, action] of Object.entries(bindings)) {
+      if (clone[section][chord] === undefined) {
+        clone[section][chord] = cloneJson(action);
+        changed = true;
+      } else {
+        skippedConflicts.push({ section, chord, existing: clone[section][chord], incoming: action });
+      }
+    }
+  }
+
+  return { updatedKeys: clone, skippedConflicts, changed };
+}
+
+export async function readShippedRegistry() {
+  const installed = await readJsonFile(joinPath(appHome(), "installed.json"), {});
+  const shippedMods = new Set();
+  const shippedLayouts = new Set();
+  for (const key of Object.keys(installed ?? {})) {
+    if (key.startsWith("layout:")) {
+      shippedLayouts.add(key.slice("layout:".length));
+    } else {
+      shippedMods.add(key);
+    }
+  }
+  return { shippedMods, shippedLayouts };
+}
+
+async function listModEntries(baseDir) {
+  if (!(await fs.exists(baseDir).catch(() => false))) return [];
+  const entries = await fs.readdir(baseDir, { withFileTypes: true });
+  const results = [];
+  for (const entry of entries) {
+    if (entry.name.startsWith(".")) continue;
+    const fullPath = joinPath(baseDir, entry.name);
+    const linked = await isSymlinkPath(fullPath);
+    if (entry.isDirectory() || linked) {
+      results.push({
+        name: entry.name,
+        path: fullPath,
+        isSymlink: linked,
+        symlinkTarget: linked ? await readSymlinkTarget(fullPath) : null,
+      });
+    }
+  }
+  return results;
+}
+
+async function readAllLayouts() {
+  const layoutsDir = joinPath(appHome(), "layouts");
+  if (!(await fs.exists(layoutsDir).catch(() => false))) return [];
+  const entries = await fs.readdir(layoutsDir, { withFileTypes: true });
+  const list = [];
+  for (const entry of entries) {
+    if (entry.isDirectory() || !entry.name.endsWith(".json")) continue;
+    const name = entry.name.slice(0, -".json".length);
+    const filePath = joinPath(layoutsDir, entry.name);
+    const data = await readJsonFile(filePath, null);
+    if (data) list.push({ name, filePath, data });
+  }
+  list.sort((a, b) => a.name.localeCompare(b.name));
+  return list;
+}
+
+export async function checkModHealth(modPath) {
+  const candidates = ["herdr-app", joinPath(home(), ".local/bin/herdr-app")];
+  for (const bin of candidates) {
+    try {
+      const r = await exec(bin, ["check", modPath], { timeout: 15000 });
+      const output = [r.stdout, r.stderr].filter(Boolean).join("\n").trim();
+      return {
+        ok: r.code === 0,
+        code: r.code,
+        output: output || (r.code === 0 ? "Check passed." : `Exited with code ${r.code}`),
+        missingCli: false,
+      };
+    } catch {
+      // Try fallback binary location.
+    }
+  }
+  return {
+    ok: true,
+    code: 0,
+    output: "herdr-app CLI not found on PATH; skipped check.",
+    missingCli: true,
+  };
+}
+
+export async function scanAllMods(stateInput = null) {
+  const state = stateInput ?? (await loadState());
+  const { shippedMods, shippedLayouts } = await readShippedRegistry();
+  const [enabledEntries, disabledEntries, layouts, keysData] = await Promise.all([
+    listModEntries(joinPath(appHome(), "mods")),
+    listModEntries(disabledRoot()),
+    readAllLayouts(),
+    readJsonFile(joinPath(appHome(), "keys.json"), {}),
+  ]);
+
+  const combined = [
+    ...enabledEntries.map((e) => ({ ...e, enabled: true })),
+    ...disabledEntries.map((e) => ({ ...e, enabled: false })),
+  ];
+
+  // Deduplicate if somehow present in both (enabled wins)
+  const seenNames = new Set();
+  const uniqueEntries = [];
+  for (const item of combined) {
+    if (seenNames.has(item.name)) continue;
+    seenNames.add(item.name);
+    uniqueEntries.push(item);
+  }
+
+  const mods = [];
+  for (const entry of uniqueEntries) {
+    const shipped = shippedMods.has(entry.name);
+    const isSelf = entry.name === SELF_MOD_NAME;
+    const modJson = await readJsonFile(joinPath(entry.path, "mod.json"), null);
+    const hasMain = await fs.exists(joinPath(entry.path, "main.js")).catch(() => false);
+    const hasLink = await fs.exists(joinPath(entry.path, "link.js")).catch(() => false);
+
+    let fileCount = 0;
+    let locallyModified = false;
+    let modifiedFiles = [];
+    const meta = state.mods?.[entry.name] ?? null;
+    const disabledInfo = state.disabled?.[entry.name] ?? null;
+
+    let effectiveSymlink = entry.isSymlink;
+    let effectiveSymlinkTarget = entry.symlinkTarget;
+    if (!entry.enabled && disabledInfo?.isSymlink) {
+      effectiveSymlink = true;
+      effectiveSymlinkTarget = disabledInfo.symlinkTarget ?? null;
+    }
+
+    if (!shipped) {
+      try {
+        const hashed = await hashDirectory(entry.path);
+        fileCount = hashed.fileCount;
+        if (meta?.hashes?.files && !effectiveSymlink) {
+          modifiedFiles = diffHashes(meta.hashes.files, hashed.files);
+          locallyModified = modifiedFiles.length > 0;
+        }
+      } catch {
+        fileCount = 0;
+      }
+    }
+
+    const layoutRefs = [];
+    const allBlockIds = [];
+    for (const lay of layouts) {
+      const refs = findModReferencesInLayout(lay.data, entry.name);
+      if (refs.blockIds.length > 0 || refs.rootFields.length > 0 || refs.inLinkHandlers || refs.hasUnsafePlacement) {
+        layoutRefs.push({
+          layout: lay.name,
+          shipped: shippedLayouts.has(lay.name),
+          ...refs,
+        });
+        allBlockIds.push(...refs.blockIds);
+      }
+    }
+    if (!entry.enabled && disabledInfo?.layoutRemovals) {
+      for (const lr of disabledInfo.layoutRemovals) {
+        for (const r of lr.removals ?? []) {
+          if (r.node?.id) allBlockIds.push(r.node.id);
+        }
+      }
+    }
+
+    const keyRefs = [];
+    for (const [section, bindings] of Object.entries(keysData ?? {})) {
+      if (!bindings || typeof bindings !== "object" || Array.isArray(bindings)) continue;
+      for (const [chord, action] of Object.entries(bindings)) {
+        if (actionReferencesMod(action, entry.name, allBlockIds)) {
+          keyRefs.push({ section, chord, action });
+        }
+      }
+    }
+
+    let detectedGit = null;
+    if (!shipped && !meta?.source) {
+      detectedGit = await detectGitSource(entry.path);
+    }
+
+    const hasBackup = !shipped ? await hasBackupDir(entry.name) : false;
+    const hasUpdate = Boolean(
+      meta?.source &&
+      meta?.installedSha &&
+      meta?.remoteSha &&
+      meta.installedSha.toLowerCase() !== meta.remoteSha.toLowerCase(),
+    );
+
+    mods.push({
+      name: entry.name,
+      enabled: entry.enabled,
+      shipped,
+      isSelf,
+      isSymlink: effectiveSymlink,
+      symlinkTarget: effectiveSymlinkTarget,
+      path: entry.path,
+      modJson,
+      fileCount,
+      hasMain,
+      hasLink,
+      locallyModified,
+      modifiedFiles,
+      hasBackup,
+      hasUpdate,
+      references: {
+        layouts: layoutRefs,
+        keys: keyRefs,
+      },
+      meta,
+      disabledInfo,
+      detectedGit,
+    });
+  }
+
+  mods.sort((a, b) => {
+    if (a.shipped !== b.shipped) return a.shipped ? 1 : -1;
+    if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+    if (a.hasUpdate !== b.hasUpdate) return a.hasUpdate ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+
+  return { mods, state };
+}
+
+export async function linkModSource(name, rawInput, state) {
+  const source = parseSourceInput(rawInput);
+  const modDir = joinPath(appHome(), "mods", name);
+  const exists = await fs.exists(modDir).catch(() => false);
+  const targetDir = exists ? modDir : joinPath(disabledRoot(), name);
+  if (!(await fs.exists(targetDir).catch(() => false))) {
+    throw new Error(`Mod "${name}" directory not found.`);
+  }
+
+  const [remote, gitInfo, hashed] = await Promise.all([
+    checkRemoteUpdate(source, null),
+    detectGitSource(targetDir),
+    hashDirectory(targetDir),
+  ]);
+
+  const installedSha = gitInfo?.sha ?? remote.remoteSha;
+  const hasUpdate = Boolean(installedSha && remote.remoteSha && installedSha !== remote.remoteSha);
+  const commits = hasUpdate ? (await checkRemoteUpdate(source, installedSha)).commits : [];
+
+  state.mods[name] = {
+    ...(state.mods[name] ?? {}),
+    source,
+    installedSha,
+    remoteSha: remote.remoteSha,
+    remoteCommits: commits,
+    lastCheckedAt: Date.now(),
+    hashes: hashed,
+  };
+  await saveState(state);
+  return state.mods[name];
+}
+
+export async function adoptDetectedGit(name, detectedGit, state) {
+  if (!detectedGit?.source) {
+    throw new Error(`No Git repository metadata detected for "${name}".`);
+  }
+  const modDir = joinPath(appHome(), "mods", name);
+  const targetDir = (await fs.exists(modDir).catch(() => false)) ? modDir : joinPath(disabledRoot(), name);
+  const hashed = await hashDirectory(targetDir);
+  const installedSha = detectedGit.sha ?? null;
+
+  let remoteSha = installedSha;
+  let commits = [];
+  try {
+    const remote = await checkRemoteUpdate(detectedGit.source, installedSha);
+    remoteSha = remote.remoteSha;
+    commits = remote.commits;
+  } catch {
+    // Allow adopting even if offline; remote check can run later.
+  }
+
+  state.mods[name] = {
+    ...(state.mods[name] ?? {}),
+    source: detectedGit.source,
+    installedSha,
+    remoteSha,
+    remoteCommits: commits,
+    lastCheckedAt: Date.now(),
+    hashes: hashed,
+  };
+  await saveState(state);
+  return state.mods[name];
+}
+
+export async function unlinkModSource(name, state) {
+  if (state.mods?.[name]) {
+    delete state.mods[name];
+    await saveState(state);
+  }
+}
+
+export async function checkUpdatesForMods(modList, state, onProgress = null) {
+  const targets = modList.filter((m) => !m.shipped && m.meta?.source);
+  const results = { checked: 0, updatesFound: 0, errors: [] };
+  const concurrency = 4;
+  let index = 0;
+
+  async function worker() {
+    while (index < targets.length) {
+      const current = targets[index++];
+      if (onProgress) onProgress(current.name, index, targets.length);
+      try {
+        const res = await checkRemoteUpdate(current.meta.source, current.meta.installedSha);
+        state.mods[current.name] = {
+          ...state.mods[current.name],
+          remoteSha: res.remoteSha,
+          remoteCommits: res.commits,
+          lastCheckedAt: Date.now(),
+          lastError: null,
+        };
+        results.checked += 1;
+        if (res.hasUpdate) results.updatesFound += 1;
+      } catch (err) {
+        const msg = String(err?.message ?? err);
+        state.mods[current.name] = {
+          ...state.mods[current.name],
+          lastCheckedAt: Date.now(),
+          lastError: msg,
+        };
+        results.errors.push({ name: current.name, error: msg });
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, worker));
+  await saveState(state);
+  return results;
+}
+
+export async function installModFromSource(
+  rawInput,
+  state,
+  { chosenSubpath = null, customName = null, mergeKeys = false } = {},
+) {
+  const source = parseSourceInput(rawInput);
+  const inspection = await cloneAndInspectRepo(source, customName);
+
+  try {
+    if (inspection.candidates.length === 0) {
+      throw new Error("No Herdr mod (main.js, mod.json, or link.js) was found in that repository.");
+    }
+
+    let chosen = null;
+    if (chosenSubpath !== null && chosenSubpath !== undefined) {
+      chosen = inspection.candidates.find((c) => c.subpath === chosenSubpath);
+      if (!chosen) {
+        throw new Error(`Candidate subpath "${chosenSubpath}" was not found.`);
+      }
+    } else if (inspection.candidates.length > 1) {
+      return {
+        needsChoice: true,
+        source,
+        candidates: inspection.candidates.map((c) => ({ name: c.name, subpath: c.subpath })),
+        hasKeysJson: inspection.hasKeysJson,
+      };
+    } else {
+      chosen = inspection.candidates[0];
+    }
+
+    const modName = (customName ? customName.trim() : chosen.name).replace(/[^a-zA-Z0-9_-]/g, "-");
+    if (!modName || modName === "." || modName === "..") {
+      throw new Error(`Invalid mod name "${modName}".`);
+    }
+
+    const { shippedMods } = await readShippedRegistry();
+    if (shippedMods.has(modName)) {
+      throw new Error(`"${modName}" conflicts with a shipped Herdr mod.`);
+    }
+
+    const destDir = joinPath(appHome(), "mods", modName);
+    const disDir = joinPath(disabledRoot(), modName);
+    if ((await fs.exists(destDir).catch(() => false)) || (await isSymlinkPath(destDir))) {
+      throw new Error(`Mod "${modName}" is already installed.`);
+    }
+    if (await fs.exists(disDir).catch(() => false)) {
+      throw new Error(`Mod "${modName}" exists in disabled mods. Re-enable or delete it first.`);
+    }
+
+    await copyDirRecursive(chosen.absPath, destDir, { skipIgnored: true });
+    const health = await checkModHealth(destDir);
+    if (!health.ok) {
+      await removeDirRecursive(destDir);
+      throw new Error(`Mod failed herdr-app check:\n${health.output}`);
+    }
+
+    let keyConflicts = [];
+    if (mergeKeys && inspection.keysJsonPath) {
+      const repoKeys = await readJsonFile(inspection.keysJsonPath, null);
+      if (repoKeys && typeof repoKeys === "object") {
+        const currentKeysPath = joinPath(appHome(), "keys.json");
+        const currentKeys = await readJsonFile(currentKeysPath, {});
+        const merged = restoreModKeys(currentKeys, repoKeys);
+        keyConflicts = merged.skippedConflicts;
+        if (merged.changed) {
+          await writeJsonFile(currentKeysPath, merged.updatedKeys);
+        }
+      }
+    }
+
+    const hashed = await hashDirectory(destDir);
+    state.mods[modName] = {
+      source: {
+        ...source,
+        branch: inspection.branch || source.branch,
+        subpath: chosen.subpath || null,
+      },
+      installedSha: inspection.commitSha,
+      remoteSha: inspection.commitSha,
+      remoteCommits: [],
+      lastCheckedAt: Date.now(),
+      hashes: hashed,
+      hasBackup: false,
+      backupSha: null,
+      backupAt: null,
+      lastError: null,
+    };
+    await saveState(state);
+
+    notify({
+      title: `Installed ${modName}`,
+      body: `${source.owner}/${source.repo}`,
+      level: "success",
+    });
+
+    return {
+      needsChoice: false,
+      name: modName,
+      health,
+      keyConflicts,
+    };
+  } finally {
+    await removeDirRecursive(inspection.cloneDir).catch(() => {});
+  }
+}
+
+export async function updateMod(name, state, { force = false } = {}) {
+  const { shippedMods } = await readShippedRegistry();
+  if (shippedMods.has(name)) {
+    throw new Error(`"${name}" is a shipped Herdr mod and cannot be modified.`);
+  }
+
+  const meta = state.mods?.[name];
+  if (!meta?.source) {
+    throw new Error(`No source repository linked for "${name}".`);
+  }
+
+  const modDir = joinPath(appHome(), "mods", name);
+  if (!(await fs.exists(modDir).catch(() => false)) && !(await isSymlinkPath(modDir))) {
+    throw new Error(`"${name}" is disabled or missing. Enable it before updating.`);
+  }
+
+  if (await isSymlinkPath(modDir)) {
+    return {
+      ok: false,
+      isSymlink: true,
+      error: `"${name}" is a symlink. Pull updates directly in its target repository.`,
+    };
+  }
+
+  const currentHash = await hashDirectory(modDir);
+  if (meta.hashes?.files && !force) {
+    const modifiedFiles = diffHashes(meta.hashes.files, currentHash.files);
+    if (modifiedFiles.length > 0) {
+      return {
+        ok: false,
+        needsForce: true,
+        modifiedFiles,
+      };
+    }
+  }
+
+  const inspection = await cloneAndInspectRepo(meta.source, name);
+  try {
+    if (inspection.candidates.length === 0) {
+      throw new Error("No mod files found in upstream repository.");
+    }
+    const chosen =
+      (meta.source.subpath
+        ? inspection.candidates.find((c) => c.subpath === meta.source.subpath)
+        : null) ??
+      inspection.candidates.find((c) => c.name === name) ??
+      (inspection.candidates.length === 1 ? inspection.candidates[0] : null);
+
+    if (!chosen) {
+      throw new Error(`Could not match "${name}" in upstream repository.`);
+    }
+
+    const previousSha = meta.installedSha ?? null;
+    await backupModDir(name);
+    await removeDirRecursive(modDir);
+    await copyDirRecursive(chosen.absPath, modDir, { skipIgnored: true });
+
+    const health = await checkModHealth(modDir);
+    if (!health.ok) {
+      await restoreBackupDir(name);
+      return {
+        ok: false,
+        rolledBack: true,
+        error: `Update failed herdr-app check and was rolled back:\n${health.output}`,
+      };
+    }
+
+    const nextHash = await hashDirectory(modDir);
+    state.mods[name] = {
+      ...meta,
+      source: {
+        ...meta.source,
+        branch: inspection.branch || meta.source.branch,
+        subpath: chosen.subpath || meta.source.subpath || null,
+      },
+      installedSha: inspection.commitSha,
+      remoteSha: inspection.commitSha,
+      remoteCommits: [],
+      lastCheckedAt: Date.now(),
+      hashes: nextHash,
+      hasBackup: true,
+      backupSha: previousSha,
+      backupAt: Date.now(),
+      lastError: null,
+    };
+    await saveState(state);
+
+    notify({
+      title: `Updated ${name}`,
+      body: inspection.commitSha ? `Commit ${inspection.commitSha.slice(0, 7)}` : undefined,
+      level: "success",
+    });
+
+    return {
+      ok: true,
+      sha: inspection.commitSha,
+      health,
+    };
+  } finally {
+    await removeDirRecursive(inspection.cloneDir).catch(() => {});
+  }
+}
+
+export async function updateAllMods(modList, state, onProgress = null) {
+  const targets = modList.filter((m) => m.enabled && !m.shipped && !m.isSymlink && m.hasUpdate);
+  const updated = [];
+  const skippedModified = [];
+  const failed = [];
+
+  for (let i = 0; i < targets.length; i++) {
+    const mod = targets[i];
+    if (onProgress) onProgress(mod.name, i + 1, targets.length);
+    try {
+      const res = await updateMod(mod.name, state, { force: false });
+      if (res.ok) {
+        updated.push(mod.name);
+      } else if (res.needsForce) {
+        skippedModified.push({ name: mod.name, files: res.modifiedFiles });
+      } else {
+        failed.push({ name: mod.name, error: res.error });
+      }
+    } catch (err) {
+      failed.push({ name: mod.name, error: String(err?.message ?? err) });
+    }
+  }
+
+  if (targets.length > 0) {
+    const parts = [`${updated.length} updated`];
+    if (skippedModified.length > 0) parts.push(`${skippedModified.length} skipped (modified)`);
+    if (failed.length > 0) parts.push(`${failed.length} failed`);
+    notify({
+      title: "Modman Update All",
+      body: parts.join(", "),
+      level: failed.length > 0 ? "warning" : "success",
+    });
+  }
+
+  return { updated, skippedModified, failed };
+}
+
+export async function rollbackMod(name, state) {
+  const { shippedMods } = await readShippedRegistry();
+  if (shippedMods.has(name)) {
+    throw new Error(`"${name}" is a shipped Herdr mod.`);
+  }
+  const modDir = joinPath(appHome(), "mods", name);
+  if (await isSymlinkPath(modDir)) {
+    throw new Error(`Cannot roll back symlinked mod "${name}".`);
+  }
+  await restoreBackupDir(name);
+  const health = await checkModHealth(modDir);
+  const hashed = await hashDirectory(modDir);
+  const meta = state.mods?.[name] ?? {};
+  state.mods[name] = {
+    ...meta,
+    installedSha: meta.backupSha ?? meta.installedSha ?? null,
+    hashes: hashed,
+    lastError: health.ok ? null : health.output,
+  };
+  await saveState(state);
+  notify({
+    title: `Rolled back ${name}`,
+    body: meta.backupSha ? `Restored ${meta.backupSha.slice(0, 7)}` : "Restored previous backup",
+    level: health.ok ? "info" : "warning",
+  });
+  return { ok: health.ok, health };
+}
+
+export async function disableMod(name, state) {
+  if (name === SELF_MOD_NAME) {
+    throw new Error("Modman cannot disable itself.");
+  }
+  const { shippedMods, shippedLayouts } = await readShippedRegistry();
+  if (shippedMods.has(name)) {
+    throw new Error(`"${name}" is a shipped Herdr mod and cannot be disabled.`);
+  }
+
+  const modDir = joinPath(appHome(), "mods", name);
+  const linked = await isSymlinkPath(modDir);
+  const exists = await fs.exists(modDir).catch(() => false);
+  if (!exists && !linked) {
+    throw new Error(`Mod "${name}" is not currently enabled.`);
+  }
+
+  const layouts = await readAllLayouts();
+  const layoutEdits = [];
+  const allBlockIds = [];
+
+  for (const lay of layouts) {
+    if (shippedLayouts.has(lay.name)) continue;
+    const detached = detachModFromLayout(lay.data, name);
+    if (detached.unsafeReason) {
+      throw new Error(`Cannot disable "${name}" (used in layout "${lay.name}"): ${detached.unsafeReason}`);
+    }
+    if (detached.changed) {
+      layoutEdits.push({
+        layout: lay.name,
+        filePath: lay.filePath,
+        updatedLayout: detached.updatedLayout,
+        removals: detached.removals,
+      });
+      for (const r of detached.removals) {
+        if (r.node?.id) allBlockIds.push(r.node.id);
+      }
+    }
+  }
+
+  const keysPath = joinPath(appHome(), "keys.json");
+  const keysData = await readJsonFile(keysPath, {});
+  const extractedKeys = extractModKeys(keysData, name, allBlockIds);
+
+  const disDir = joinPath(disabledRoot(), name);
+  let symlinkTarget = null;
+  if (linked) {
+    symlinkTarget = await readSymlinkTarget(modDir);
+    await removeDirRecursive(modDir);
+    await fs.mkdir(disDir, { recursive: true });
+  } else {
+    await fs.mkdir(disabledRoot(), { recursive: true });
+    await removeDirRecursive(disDir);
+    await copyDirRecursive(modDir, disDir, { skipIgnored: true });
+    await removeDirRecursive(modDir);
+  }
+
+  for (const edit of layoutEdits) {
+    await writeJsonFile(edit.filePath, edit.updatedLayout);
+  }
+  if (extractedKeys.changed) {
+    await writeJsonFile(keysPath, extractedKeys.updatedKeys);
+  }
+
+  state.disabled[name] = {
+    disabledAt: Date.now(),
+    layoutRemovals: layoutEdits.map((e) => ({ layout: e.layout, removals: e.removals })),
+    stashedKeys: extractedKeys.stashedKeys,
+    isSymlink: linked,
+    symlinkTarget,
+  };
+  await saveState(state);
+
+  notify({
+    title: `Disabled ${name}`,
+    body: layoutEdits.length > 0 ? `Stashed refs from ${layoutEdits.length} layout(s)` : undefined,
+    level: "info",
+  });
+}
+
+export async function enableMod(name, state) {
+  const disabledInfo = state.disabled?.[name] ?? {};
+  const disDir = joinPath(disabledRoot(), name);
+  const destDir = joinPath(appHome(), "mods", name);
+
+  if ((await fs.exists(destDir).catch(() => false)) || (await isSymlinkPath(destDir))) {
+    throw new Error(`Mod "${name}" is already enabled.`);
+  }
+
+  if (disabledInfo.isSymlink && disabledInfo.symlinkTarget) {
+    const r = await exec("ln", ["-s", disabledInfo.symlinkTarget, destDir]);
+    if (r.code !== 0) {
+      throw new Error(`Failed to restore symlink: ${(r.stderr || r.stdout).trim()}`);
+    }
+    await removeDirRecursive(disDir).catch(() => {});
+  } else {
+    if (!(await fs.exists(disDir).catch(() => false))) {
+      throw new Error(`Disabled copy for "${name}" not found.`);
+    }
+    await copyDirRecursive(disDir, destDir, { skipIgnored: true });
+    await removeDirRecursive(disDir);
+  }
+
+  const { shippedLayouts } = await readShippedRegistry();
+  const layouts = await readAllLayouts();
+  const layoutMap = new Map(layouts.map((l) => [l.name, l]));
+
+  for (const item of disabledInfo.layoutRemovals ?? []) {
+    if (shippedLayouts.has(item.layout)) continue;
+    const lay = layoutMap.get(item.layout);
+    if (!lay) continue;
+    const restored = restoreModToLayout(lay.data, item.removals);
+    if (restored.changed) {
+      await writeJsonFile(lay.filePath, restored.updatedLayout);
+    }
+  }
+
+  let keyConflicts = [];
+  if (disabledInfo.stashedKeys && Object.keys(disabledInfo.stashedKeys).length > 0) {
+    const keysPath = joinPath(appHome(), "keys.json");
+    const keysData = await readJsonFile(keysPath, {});
+    const restoredKeys = restoreModKeys(keysData, disabledInfo.stashedKeys);
+    keyConflicts = restoredKeys.skippedConflicts;
+    if (restoredKeys.changed) {
+      await writeJsonFile(keysPath, restoredKeys.updatedKeys);
+    }
+  }
+
+  const health = await checkModHealth(destDir);
+  if (state.disabled?.[name]) {
+    delete state.disabled[name];
+    await saveState(state);
+  }
+
+  notify({
+    title: `Enabled ${name}`,
+    body: keyConflicts.length > 0 ? `${keyConflicts.length} key shortcut(s) skipped due to conflict` : undefined,
+    level: health.ok ? "success" : "warning",
+  });
+
+  return { health, keyConflicts };
+}
+
+export async function deleteMod(name, state, { cleanRefs = true } = {}) {
+  if (name === SELF_MOD_NAME) {
+    throw new Error("Modman cannot delete itself while running.");
+  }
+  const { shippedMods, shippedLayouts } = await readShippedRegistry();
+  if (shippedMods.has(name)) {
+    throw new Error(`"${name}" is a shipped Herdr mod and cannot be deleted.`);
+  }
+
+  const unsafeLayouts = [];
+  if (cleanRefs) {
+    const layouts = await readAllLayouts();
+    const allBlockIds = [];
+    for (const lay of layouts) {
+      if (shippedLayouts.has(lay.name)) continue;
+      const detached = detachModFromLayout(lay.data, name);
+      if (detached.unsafeReason) {
+        unsafeLayouts.push(`${lay.name}: ${detached.unsafeReason}`);
+        continue;
+      }
+      if (detached.changed) {
+        await writeJsonFile(lay.filePath, detached.updatedLayout);
+        for (const r of detached.removals) {
+          if (r.node?.id) allBlockIds.push(r.node.id);
+        }
+      }
+    }
+
+    const keysPath = joinPath(appHome(), "keys.json");
+    const keysData = await readJsonFile(keysPath, {});
+    const extracted = extractModKeys(keysData, name, allBlockIds);
+    if (extracted.changed) {
+      await writeJsonFile(keysPath, extracted.updatedKeys);
+    }
+  }
+
+  await removeDirRecursive(joinPath(appHome(), "mods", name)).catch(() => {});
+  await removeDirRecursive(joinPath(disabledRoot(), name)).catch(() => {});
+  await removeDirRecursive(joinPath(backupsRoot(), name)).catch(() => {});
+
+  if (state.mods?.[name]) delete state.mods[name];
+  if (state.disabled?.[name]) delete state.disabled[name];
+  await saveState(state);
+
+  notify({
+    title: `Deleted ${name}`,
+    body: unsafeLayouts.length > 0 ? `Check layout(s): ${unsafeLayouts.join("; ")}` : undefined,
+    level: unsafeLayouts.length > 0 ? "warning" : "info",
+  });
+
+  return { unsafeLayouts };
+}

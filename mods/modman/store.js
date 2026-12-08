@@ -1,0 +1,255 @@
+import * as fs from "fs/promises";
+import { createHash } from "crypto";
+import { appHome, exec, readTextFile, window } from "herdr";
+
+export const IGNORED_NAMES = new Set([
+  ".git",
+  "node_modules",
+  "jsconfig.json",
+  "gpui-kit.d.ts",
+  "herdr.d.ts",
+  ".DS_Store",
+]);
+
+export function normalizePath(p) {
+  return String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+export function joinPath(...parts) {
+  return parts
+    .filter((p) => p !== undefined && p !== null && p !== "")
+    .map((p, idx) => {
+      const s = String(p).replace(/\\/g, "/");
+      return idx === 0 ? s.replace(/\/+$/, "") : s.replace(/^\/+|\/+$/g, "");
+    })
+    .filter((p) => p !== "")
+    .join("/");
+}
+
+export function parentDir(p) {
+  const norm = normalizePath(p);
+  const idx = norm.lastIndexOf("/");
+  return idx > 0 ? norm.slice(0, idx) : "/";
+}
+
+export function dataRoot() {
+  return joinPath(appHome(), "data", "modman");
+}
+
+export function statePath() {
+  return joinPath(dataRoot(), "state.json");
+}
+
+export function disabledRoot() {
+  return joinPath(dataRoot(), "disabled");
+}
+
+export function backupsRoot() {
+  return joinPath(dataRoot(), "backups");
+}
+
+export function tmpRoot() {
+  return joinPath(dataRoot(), "tmp");
+}
+
+export async function isSymlinkPath(targetPath) {
+  if (!targetPath || window()?.platform === "windows") return false;
+  try {
+    const r = await exec("test", ["-L", targetPath]);
+    return r.code === 0;
+  } catch {
+    return false;
+  }
+}
+
+export async function readSymlinkTarget(targetPath) {
+  if (!targetPath || window()?.platform === "windows") return null;
+  try {
+    const r = await exec("readlink", [targetPath]);
+    return r.code === 0 ? r.stdout.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function listFilesRecursive(dir, relPrefix = "", { skipIgnored = true } = {}) {
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+  const files = [];
+  for (const entry of entries) {
+    if (skipIgnored && IGNORED_NAMES.has(entry.name)) continue;
+    const abs = joinPath(dir, entry.name);
+    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      const nested = await listFilesRecursive(abs, rel, { skipIgnored });
+      files.push(...nested);
+    } else {
+      files.push(rel);
+    }
+  }
+  files.sort();
+  return files;
+}
+
+export async function copyDirRecursive(src, dest, { skipIgnored = true } = {}) {
+  await fs.mkdir(dest, { recursive: true });
+  const entries = await fs.readdir(src, { withFileTypes: true });
+  for (const entry of entries) {
+    if (skipIgnored && IGNORED_NAMES.has(entry.name)) continue;
+    const srcPath = joinPath(src, entry.name);
+    const destPath = joinPath(dest, entry.name);
+    if (entry.isDirectory()) {
+      await copyDirRecursive(srcPath, destPath, { skipIgnored });
+    } else {
+      const bytes = await fs.readFile(srcPath);
+      await fs.writeFile(destPath, bytes);
+    }
+  }
+}
+
+function assertSafeAppSubpath(dir) {
+  const normApp = normalizePath(appHome());
+  const normDir = normalizePath(dir);
+  if (!normDir || normDir === "/" || !normApp) {
+    throw new Error(`Refusing unsafe path removal: ${dir}`);
+  }
+  if (!normDir.startsWith(`${normApp}/`) || normDir === normApp) {
+    throw new Error(`Refusing to remove path outside appHome: ${dir}`);
+  }
+}
+
+export async function removeDirRecursive(dir) {
+  assertSafeAppSubpath(dir);
+  const exists = await fs.exists(dir).catch(() => false);
+  const linked = await isSymlinkPath(dir);
+  if (!exists && !linked) return;
+
+  if (linked) {
+    try {
+      await fs.unlink(dir);
+    } catch {
+      await exec("rm", [dir]);
+    }
+    return;
+  }
+
+  const entries = await fs.readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const child = joinPath(dir, entry.name);
+    if (await isSymlinkPath(child)) {
+      try {
+        await fs.unlink(child);
+      } catch {
+        await exec("rm", [child]);
+      }
+    } else if (entry.isDirectory()) {
+      await removeDirRecursive(child);
+    } else {
+      await fs.unlink(child);
+    }
+  }
+  await fs.rmdir(dir);
+}
+
+export async function hashDirectory(dir) {
+  const relFiles = await listFilesRecursive(dir, "", { skipIgnored: true });
+  const files = {};
+  for (const rel of relFiles) {
+    const buf = await fs.readFile(joinPath(dir, rel));
+    files[rel] = createHash("sha256").update(buf).digest("hex");
+  }
+  const treeInput = relFiles.map((rel) => `${rel}:${files[rel]}`).join("\n");
+  const treeHash = createHash("sha256").update(treeInput).digest("hex");
+  return {
+    files,
+    treeHash,
+    fileCount: relFiles.length,
+  };
+}
+
+export function diffHashes(baselineFiles, currentFiles) {
+  const base = baselineFiles ?? {};
+  const curr = currentFiles ?? {};
+  const modified = [];
+  const keys = new Set([...Object.keys(base), ...Object.keys(curr)]);
+  for (const k of keys) {
+    if (base[k] !== curr[k]) modified.push(k);
+  }
+  modified.sort();
+  return modified;
+}
+
+export function defaultState() {
+  return {
+    version: 1,
+    mods: {},
+    disabled: {},
+  };
+}
+
+export async function loadState() {
+  const path = statePath();
+  try {
+    if (!(await fs.exists(path))) return defaultState();
+    const text = await fs.readFile(path, "utf8");
+    const parsed = JSON.parse(text);
+    return {
+      version: 1,
+      mods: parsed?.mods && typeof parsed.mods === "object" ? parsed.mods : {},
+      disabled: parsed?.disabled && typeof parsed.disabled === "object" ? parsed.disabled : {},
+    };
+  } catch {
+    return defaultState();
+  }
+}
+
+export async function saveState(state) {
+  await fs.mkdir(dataRoot(), { recursive: true });
+  const payload = {
+    version: 1,
+    mods: state?.mods ?? {},
+    disabled: state?.disabled ?? {},
+  };
+  await fs.writeFile(statePath(), `${JSON.stringify(payload, null, 2)}\n`);
+}
+
+export async function hasBackupDir(name) {
+  return fs.exists(joinPath(backupsRoot(), name)).catch(() => false);
+}
+
+export async function backupModDir(name) {
+  const src = joinPath(appHome(), "mods", name);
+  const dest = joinPath(backupsRoot(), name);
+  if (!(await fs.exists(src))) {
+    throw new Error(`Mod folder not found for backup: ${src}`);
+  }
+  await fs.mkdir(backupsRoot(), { recursive: true });
+  await removeDirRecursive(dest);
+  await copyDirRecursive(src, dest, { skipIgnored: true });
+  return dest;
+}
+
+export async function restoreBackupDir(name) {
+  const src = joinPath(backupsRoot(), name);
+  const dest = joinPath(appHome(), "mods", name);
+  if (!(await fs.exists(src))) {
+    throw new Error(`No backup found for "${name}"`);
+  }
+  await removeDirRecursive(dest);
+  await copyDirRecursive(src, dest, { skipIgnored: true });
+  return dest;
+}
+
+export async function writeJsonFile(filePath, obj) {
+  await fs.mkdir(parentDir(filePath), { recursive: true });
+  await fs.writeFile(filePath, `${JSON.stringify(obj, null, 2)}\n`);
+}
+
+export async function readJsonFile(filePath, fallback = null) {
+  try {
+    const text = await readTextFile(filePath);
+    if (text === null) return fallback;
+    return JSON.parse(text);
+  } catch {
+    return fallback;
+  }
+}

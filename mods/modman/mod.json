@@ -1,0 +1,15 @@
+{
+  "place": "none",
+  "overlay": {
+    "width": 840,
+    "height": 600
+  },
+  "palette": [
+    {
+      "title": "Manage Mods (Modman)",
+      "command": "mod.open",
+      "args": { "name": "modman" },
+      "words": "modman mods plugins extensions update enable disable delete install"
+    }
+  ]
+}
