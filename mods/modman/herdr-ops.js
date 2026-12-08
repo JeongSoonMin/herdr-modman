@@ -4,6 +4,7 @@ import {
   backupsRoot,
   backupModDir,
   copyDirRecursive,
+  dataRoot,
   diffHashes,
   disabledRoot,
   hasBackupDir,
@@ -1075,15 +1076,13 @@ export async function enableMod(name, state) {
   return { health, keyConflicts };
 }
 
-export async function deleteMod(name, state, { cleanRefs = true } = {}) {
-  if (name === SELF_MOD_NAME) {
-    throw new Error("Modman cannot delete itself while running.");
-  }
+export async function deleteMod(name, state, { cleanRefs = true, removeData = true } = {}) {
   const { shippedMods, shippedLayouts } = await readShippedRegistry();
   if (shippedMods.has(name)) {
     throw new Error(`"${name}" is a shipped Herdr mod and cannot be deleted.`);
   }
 
+  const isSelf = name === SELF_MOD_NAME;
   const unsafeLayouts = [];
   if (cleanRefs) {
     const layouts = await readAllLayouts();
@@ -1117,6 +1116,33 @@ export async function deleteMod(name, state, { cleanRefs = true } = {}) {
 
   if (state.mods?.[name]) delete state.mods[name];
   if (state.disabled?.[name]) delete state.disabled[name];
+
+  let preservedDisabledCount = 0;
+  if (isSelf) {
+    const disabledEntries = await listModEntries(disabledRoot());
+    preservedDisabledCount = disabledEntries.length;
+    if (removeData && preservedDisabledCount === 0) {
+      await removeDirRecursive(dataRoot()).catch(() => {});
+    } else {
+      await saveState(state);
+    }
+
+    const bodyParts = [];
+    if (preservedDisabledCount > 0) {
+      bodyParts.push(`Preserved ${preservedDisabledCount} disabled mod(s) in data/modman/disabled`);
+    }
+    if (unsafeLayouts.length > 0) {
+      bodyParts.push(`Check layout(s): ${unsafeLayouts.join("; ")}`);
+    }
+    notify({
+      title: "Uninstalled Modman",
+      body: bodyParts.length > 0 ? bodyParts.join(" · ") : undefined,
+      level: unsafeLayouts.length > 0 ? "warning" : "info",
+    });
+
+    return { unsafeLayouts, isSelf: true, preservedDisabledCount };
+  }
+
   await saveState(state);
 
   notify({
@@ -1125,5 +1151,5 @@ export async function deleteMod(name, state, { cleanRefs = true } = {}) {
     level: unsafeLayouts.length > 0 ? "warning" : "info",
   });
 
-  return { unsafeLayouts };
+  return { unsafeLayouts, isSelf: false, preservedDisabledCount: 0 };
 }

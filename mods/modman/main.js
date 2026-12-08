@@ -288,9 +288,16 @@ export default class Modman extends View {
   onDeleteConfirmed(cx) {
     const req = this.confirmDelete;
     if (!req) return;
-    this.runTask(cx, `Deleting ${req.name}…`, async () => {
-      const res = await deleteMod(req.name, this.state, { cleanRefs: req.cleanRefs });
+    this.runTask(cx, req.isSelf ? "Uninstalling Modman…" : `Deleting ${req.name}…`, async () => {
+      const res = await deleteMod(req.name, this.state, {
+        cleanRefs: req.cleanRefs,
+        removeData: req.removeData ?? true,
+      });
       this.confirmDelete = null;
+      if (res.isSelf) {
+        closeOverlay(props()?.overlay);
+        return;
+      }
       await this.reload();
       this.statusMessage = {
         level: res.unsafeLayouts.length > 0 ? "warning" : "info",
@@ -678,7 +685,31 @@ export default class Modman extends View {
       .children(children);
   }
 
-  renderDetail(t, mod) {
+  checkbox(t, id, checked, label, onClick) {
+    return h_flex()
+      .id(id)
+      .gap(6)
+      .items_center()
+      .cursor_pointer()
+      .on_click(onClick)
+      .child(
+        h_flex()
+          .w(14)
+          .h(14)
+          .items_center()
+          .justify_center()
+          .rounded(3)
+          .border_1()
+          .border_color(checked ? t.accent : t.input)
+          .bg(checked ? t.accent : t.background)
+          .text_size(10)
+          .text_color(t.accent_foreground ?? t.solid_foreground)
+          .child(checked ? "✓" : "")
+      )
+      .child(div().text_size(11.5).text_color(t.foreground).child(label));
+  }
+
+  renderDetail(t, mod, counts) {
     if (!mod) {
       return v_flex()
         .id("mm-detail-empty")
@@ -746,25 +777,29 @@ export default class Modman extends View {
           })
         );
       }
-      if (!mod.isSelf) {
-        actionButtons.push(
-          this.btn(
-            t,
-            "mm-act-delete",
-            "Delete",
-            (_e, cx) => {
-              this.confirmDelete = { name: mod.name, cleanRefs: true };
-              cx.notify();
-            },
-            { danger: true, disabled: this.busy }
-          )
-        );
-      }
+      actionButtons.push(
+        this.btn(
+          t,
+          "mm-act-delete",
+          mod.isSelf ? "Uninstall Modman" : "Delete",
+          (_e, cx) => {
+            this.confirmDelete = {
+              name: mod.name,
+              isSelf: mod.isSelf,
+              cleanRefs: true,
+              removeData: true,
+            };
+            cx.notify();
+          },
+          { danger: true, disabled: this.busy }
+        )
+      );
     }
 
     const cards = [];
 
     if (deletePending) {
+      const disabledCount = counts?.disabled ?? 0;
       cards.push(
         v_flex()
           .p(12)
@@ -778,42 +813,57 @@ export default class Modman extends View {
               .text_size(12.5)
               .font_semibold()
               .text_color(t.ansi1 ?? t.blocked)
-              .child(`Delete "${mod.name}"?`)
+              .child(deletePending.isSelf ? "Uninstall Modman?" : `Delete "${mod.name}"?`)
           )
           .child(
             div()
               .text_size(11.5)
               .text_color(t.muted)
-              .child("This removes the mod files and backups permanently.")
+              .child(
+                deletePending.isSelf
+                  ? "This removes Modman from Herdr and closes this window automatically."
+                  : "This removes the mod files and backups permanently."
+              )
+          )
+          .when(deletePending.isSelf && disabledCount > 0, (el) =>
+            el.child(
+              div()
+                .text_size(11.5)
+                .text_color(t.ansi3 ?? t.done)
+                .child(`Note: ${disabledCount} disabled mod(s) exist in data/modman/disabled/ and will be preserved.`)
+            )
           )
           .child(
-            h_flex()
-              .id("mm-del-clean-refs")
-              .gap(6)
-              .items_center()
-              .cursor_pointer()
-              .on_click((_e, cx) => {
+            this.checkbox(
+              t,
+              "mm-del-clean-refs",
+              deletePending.cleanRefs,
+              "Also remove layout blocks & keybindings",
+              (_e, cx) => {
                 this.confirmDelete = {
                   ...deletePending,
                   cleanRefs: !deletePending.cleanRefs,
                 };
                 cx.notify();
-              })
-              .child(
-                h_flex()
-                  .w(14)
-                  .h(14)
-                  .items_center()
-                  .justify_center()
-                  .rounded(3)
-                  .border_1()
-                  .border_color(deletePending.cleanRefs ? t.accent : t.input)
-                  .bg(deletePending.cleanRefs ? t.accent : t.background)
-                  .text_size(10)
-                  .text_color(t.accent_foreground ?? t.solid_foreground)
-                  .child(deletePending.cleanRefs ? "✓" : "")
+              }
+            )
+          )
+          .when(deletePending.isSelf && disabledCount === 0, (el) =>
+            el.child(
+              this.checkbox(
+                t,
+                "mm-del-remove-data",
+                deletePending.removeData,
+                "Also remove Modman metadata & backups (data/modman)",
+                (_e, cx) => {
+                  this.confirmDelete = {
+                    ...deletePending,
+                    removeData: !deletePending.removeData,
+                  };
+                  cx.notify();
+                }
               )
-              .child(div().text_size(11.5).text_color(t.foreground).child("Also remove layout blocks & keybindings"))
+            )
           )
           .child(
             h_flex()
@@ -826,10 +876,16 @@ export default class Modman extends View {
                 })
               )
               .child(
-                this.btn(t, "mm-del-confirm", "Confirm Delete", (_e, cx) => this.onDeleteConfirmed(cx), {
-                  danger: true,
-                  disabled: this.busy,
-                })
+                this.btn(
+                  t,
+                  "mm-del-confirm",
+                  deletePending.isSelf ? "Confirm Uninstall" : "Confirm Delete",
+                  (_e, cx) => this.onDeleteConfirmed(cx),
+                  {
+                    danger: true,
+                    disabled: this.busy,
+                  }
+                )
               )
           )
       );
@@ -1364,7 +1420,7 @@ export default class Modman extends View {
               .min_h(0)
               .min_w(0)
               .child(this.renderList(t, visible))
-              .child(this.renderDetail(t, selected))
+              .child(this.renderDetail(t, selected, counts))
       )
       .child(this.renderFooter(t));
   }
