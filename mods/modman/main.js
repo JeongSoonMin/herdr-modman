@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input } from "gpui-base";
+import { h_flex, v_flex, InputState, Input, Popover } from "gpui-base";
 import { checking, closeOverlay, props, theme } from "herdr";
 import { defaultState, saveState } from "./store.js";
 import { discoverCommunityMods } from "./sources.js";
@@ -72,6 +72,7 @@ export default class Modman extends View {
     this.statusMessage = null;
     this.confirmDelete = null;
     this.pendingForceUpdate = null;
+    this.actionMenuOpen = false;
     this.lastCheckByMod = {};
 
     this.searchInput = InputState.new({ placeholder: "Search mods, repos, layouts..." });
@@ -556,6 +557,7 @@ export default class Modman extends View {
               (_e, cx) => {
                 this.installMode = !this.installMode;
                 this.installCandidates = null;
+                this.actionMenuOpen = false;
                 if (this.installMode) this.installInput.focus();
                 cx.notify();
               },
@@ -620,6 +622,7 @@ export default class Modman extends View {
                 .hover((s) => s.bg(active ? t.selected : t.hover).text_color(t.foreground))
                 .on_click((_e, cx) => {
                   this.filterTab = tab.id;
+                  this.actionMenuOpen = false;
                   const visible = this.filteredMods();
                   if (!visible.some((m) => m.name === this.selectedName)) {
                     this.selectedName = visible[0]?.name ?? null;
@@ -692,6 +695,7 @@ export default class Modman extends View {
               this.selectedName = mod.name;
               this.confirmDelete = null;
               this.pendingForceUpdate = null;
+              this.actionMenuOpen = false;
               this.linkUrl = "";
               this.linkInput.set_value("");
               cx.notify();
@@ -776,6 +780,76 @@ export default class Modman extends View {
       .child(div().text_size(11.5).text_color(t.foreground).child(label));
   }
 
+  toggleSwitch(t, id, checked, disabled, tooltip, onClick) {
+    return h_flex()
+      .id(id)
+      .w(32)
+      .h(18)
+      .px(2)
+      .rounded_full()
+      .items_center()
+      .border_1()
+      .border_color(checked ? t.accent : (t.input ?? t.border))
+      .bg(checked ? t.accent : (t.raised ?? t.surface))
+      .map((el) => (checked ? el.justify_end() : el.justify_start()))
+      .when(Boolean(tooltip), (el) => el.tooltip(tooltip))
+      .when(!disabled, (el) => el.cursor_pointer().hover((s) => s.opacity(0.86)).on_click(onClick))
+      .when(disabled, (el) => el.opacity(0.5))
+      .child(
+        div()
+          .w(12)
+          .h(12)
+          .rounded_full()
+          .bg(checked ? (t.accent_foreground ?? t.solid_foreground) : t.dim)
+      );
+  }
+
+  textLink(t, id, label, onClick, { accent = false, dim = false, tooltip = null, truncate = false } = {}) {
+    return div()
+      .id(id)
+      .text_size(dim ? 11 : 11.5)
+      .text_color(accent ? t.accent : dim ? t.dim : t.muted)
+      .cursor_pointer()
+      .when(truncate, (el) => el.flex_1().min_w(0).truncate())
+      .hover((s) => s.text_color(accent ? t.accent : t.foreground).underline())
+      .when(Boolean(tooltip), (el) => el.tooltip(tooltip))
+      .on_click(onClick)
+      .child(label);
+  }
+
+  menuItem(t, id, label, onClick, { danger = false, disabled = false, rightText = null } = {}) {
+    return h_flex()
+      .id(id)
+      .h(27)
+      .px(8)
+      .rounded(5)
+      .items_center()
+      .justify_between()
+      .gap(8)
+      .text_size(11.5)
+      .font_medium()
+      .text_color(disabled ? t.dim : danger ? (t.ansi1 ?? t.blocked) : t.foreground)
+      .when(!disabled, (el) =>
+        el
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .on_click((e, cx) => {
+            this.actionMenuOpen = false;
+            onClick(e, cx);
+            cx.notify();
+          })
+      )
+      .when(disabled, (el) => el.opacity(0.45))
+      .child(div().truncate().child(label))
+      .when(Boolean(rightText), (el) =>
+        el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(rightText))
+      );
+  }
+
+  menuDivider(t) {
+    return div().h(1).my(3).mx(4).bg(t.border);
+  }
+
   renderDetail(t, mod, counts) {
     if (!mod) {
       return v_flex()
@@ -801,75 +875,115 @@ export default class Modman extends View {
           : shortSha(meta.installedSha)
       : "untracked";
 
-    const actionButtons = [];
-    if (!mod.shipped) {
+    const headerControls = [];
+    if (mod.shipped) {
+      headerControls.push(
+        this.btn(t, "mm-act-folder", "Open Folder", (_e, cx) => this.onOpenFolder(cx, mod), {
+          tooltip: mod.path,
+        })
+      );
+    } else {
       if (source && mod.enabled && !mod.isSymlink) {
         if (mod.hasUpdate) {
-          actionButtons.push(
+          headerControls.push(
             this.btn(t, "mm-act-update", "Update", (_e, cx) => this.onUpdateSingle(cx, mod, false), {
               primary: true,
               disabled: this.busy,
             })
           );
         } else if (mod.needsSync) {
-          actionButtons.push(
+          headerControls.push(
             this.btn(t, "mm-act-sync", "Sync Latest", (_e, cx) => this.onUpdateSingle(cx, mod, false), {
               primary: true,
               disabled: this.busy,
               tooltip: "Download latest upstream commit to establish local tracking baseline",
             })
           );
-        } else {
-          actionButtons.push(
-            this.btn(t, "mm-act-check-up", "Check Update", (_e, cx) => this.onCheckSingleUpdate(cx, mod), {
+        }
+      }
+
+      if (!mod.isSelf) {
+        headerControls.push(
+          this.toggleSwitch(
+            t,
+            "mm-act-toggle",
+            mod.enabled,
+            this.busy,
+            mod.enabled ? "Disable mod" : "Enable mod",
+            (_e, cx) => this.onToggleEnabled(cx, mod)
+          )
+        );
+      }
+
+      const group1 = [];
+      if (source && mod.enabled && !mod.isSymlink) {
+        group1.push(
+          this.menuItem(t, "mm-menu-check-up", "Check for Updates", (_e, cx) => this.onCheckSingleUpdate(cx, mod), {
+            disabled: this.busy,
+          }),
+          this.menuItem(
+            t,
+            "mm-menu-reinstall",
+            "Reinstall from Upstream",
+            (_e, cx) => this.onUpdateSingle(cx, mod, false),
+            { disabled: this.busy }
+          )
+        );
+        if (mod.hasBackup) {
+          group1.push(
+            this.menuItem(t, "mm-menu-rollback", "Rollback", (_e, cx) => this.onRollback(cx, mod), {
               disabled: this.busy,
-            })
-          );
-          actionButtons.push(
-            this.btn(t, "mm-act-reinstall", "Reinstall", (_e, cx) => this.onUpdateSingle(cx, mod, false), {
-              disabled: this.busy,
-              tooltip: "Re-download latest upstream files for this mod",
+              rightText: shortSha(meta?.backupSha),
             })
           );
         }
       }
       if (mod.enabled) {
-        actionButtons.push(
-          this.btn(t, "mm-act-health", "Check", (_e, cx) => this.onCheckHealth(cx, mod), {
+        group1.push(
+          this.menuItem(t, "mm-menu-health", "Validate Mod", (_e, cx) => this.onCheckHealth(cx, mod), {
             disabled: this.busy,
-            tooltip: "Run herdr-app check on this mod",
+            rightText: "check",
           })
         );
       }
-      if (!mod.isSelf) {
-        actionButtons.push(
-          this.btn(
+
+      const group2 = [
+        this.menuItem(t, "mm-menu-folder", "Open Folder", (_e, cx) => this.onOpenFolder(cx, mod)),
+      ];
+      if (source?.webUrl) {
+        group2.push(
+          this.menuItem(t, "mm-menu-repo", "Open on GitHub", (_e, cx) => cx.open_url(source.webUrl), {
+            rightText: "↗",
+          })
+        );
+      }
+      if (source?.webUrl && meta?.hasRecipe) {
+        group2.push(
+          this.menuItem(
             t,
-            "mm-act-toggle",
-            mod.enabled ? "Disable" : "Enable",
-            (_e, cx) => this.onToggleEnabled(cx, mod),
-            { disabled: this.busy, primary: !mod.enabled }
+            "mm-menu-recipe",
+            "View RECIPE.md",
+            (_e, cx) => cx.open_url(`${source.webUrl}/blob/${source.branch || "HEAD"}/RECIPE.md`),
+            { rightText: "↗" }
           )
         );
       }
-      if (mod.hasBackup && mod.enabled && !mod.isSymlink) {
-        actionButtons.push(
-          this.btn(t, "mm-act-rollback", "Rollback", (_e, cx) => this.onRollback(cx, mod), {
+      if (source) {
+        group2.push(
+          this.menuItem(t, "mm-menu-unlink", "Unlink Source", (_e, cx) => this.onUnlinkSource(cx, mod), {
             disabled: this.busy,
-            tooltip: `Restore backup (${shortSha(meta?.backupSha)})`,
           })
         );
       }
-      actionButtons.push(
-        this.btn(t, "mm-act-folder", "Open Folder", (_e, cx) => this.onOpenFolder(cx, mod), {
-          tooltip: mod.path,
-        })
-      );
-      actionButtons.push(
-        this.btn(
+
+      const menuItems = [
+        ...(group1.length > 0 ? [...group1, this.menuDivider(t)] : []),
+        ...group2,
+        this.menuDivider(t),
+        this.menuItem(
           t,
-          "mm-act-delete",
-          mod.isSelf ? "Uninstall Modman" : "Delete",
+          "mm-menu-delete",
+          mod.isSelf ? "Uninstall Modman" : "Delete Mod",
           (_e, cx) => {
             this.confirmDelete = {
               name: mod.name,
@@ -880,13 +994,49 @@ export default class Modman extends View {
             cx.notify();
           },
           { danger: true, disabled: this.busy }
-        )
-      );
-    } else {
-      actionButtons.push(
-        this.btn(t, "mm-act-folder", "Open Folder", (_e, cx) => this.onOpenFolder(cx, mod), {
-          tooltip: mod.path,
-        })
+        ),
+      ];
+
+      headerControls.push(
+        Popover.new("mm-mod-actions-popover")
+          .anchor("top_right")
+          .open(this.actionMenuOpen)
+          .on_open_change((open, cx) => {
+            this.actionMenuOpen = open;
+            cx.notify();
+          })
+          .trigger(
+            h_flex()
+              .id("mm-act-more")
+              .w(28)
+              .h(26)
+              .items_center()
+              .justify_center()
+              .rounded(6)
+              .border_1()
+              .border_color(this.actionMenuOpen ? t.accent : (t.input ?? t.border))
+              .bg(this.actionMenuOpen ? t.hover : (t.raised ?? t.surface))
+              .text_size(13)
+              .font_semibold()
+              .text_color(t.foreground)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .tooltip("More actions")
+              .child("⋯")
+          )
+          .content(
+            v_flex()
+              .w(210)
+              .mt(4)
+              .p(4)
+              .gap(2)
+              .rounded(8)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.popover)
+              .shadow_md()
+              .children(menuItems)
+          )
       );
     }
 
@@ -1086,12 +1236,26 @@ export default class Modman extends View {
         ])
       );
     } else if (source) {
+      const repoLabel =
+        source.owner && source.repo ? `${source.owner}/${source.repo}` : source.webUrl || source.repoUrl;
       cards.push(
         this.renderSectionCard(
           t,
           "Source & Tracking",
           [
-            div().text_size(11.5).text_color(t.foreground).child(`Repo: ${source.webUrl || source.repoUrl}`),
+            source.webUrl
+              ? h_flex()
+                  .gap(6)
+                  .items_center()
+                  .child(div().flex_none().text_size(11.5).text_color(t.muted).child("Repo:"))
+                  .child(
+                    this.textLink(t, "mm-open-repo", `${repoLabel} ↗`, (_e, cx) => cx.open_url(source.webUrl), {
+                      accent: true,
+                      truncate: true,
+                      tooltip: source.webUrl,
+                    })
+                  )
+              : div().text_size(11.5).text_color(t.foreground).child(`Repo: ${source.repoUrl}`),
             div()
               .text_size(11.5)
               .text_color(t.muted)
@@ -1111,25 +1275,15 @@ export default class Modman extends View {
               ? div().text_size(11).text_color(t.ansi1 ?? t.blocked).child(`Last error: ${meta.lastError}`)
               : null,
           ].filter(Boolean),
-          h_flex()
-            .gap(6)
-            .when(Boolean(source.webUrl && meta?.hasRecipe), (el) =>
-              el.child(
-                this.btn(t, "mm-open-recipe", "RECIPE.md ↗", (_e, cx) =>
-                  cx.open_url(`${source.webUrl}/blob/${source.branch || "HEAD"}/RECIPE.md`)
-                )
+          source.webUrl && meta?.hasRecipe
+            ? this.textLink(
+                t,
+                "mm-open-recipe",
+                "RECIPE.md ↗",
+                (_e, cx) => cx.open_url(`${source.webUrl}/blob/${source.branch || "HEAD"}/RECIPE.md`),
+                { tooltip: "Open RECIPE.md on GitHub" }
               )
-            )
-            .when(Boolean(source.webUrl), (el) =>
-              el.child(
-                this.btn(t, "mm-open-repo", "GitHub ↗", (_e, cx) => cx.open_url(source.webUrl))
-              )
-            )
-            .child(
-              this.btn(t, "mm-unlink", "Unlink", (_e, cx) => this.onUnlinkSource(cx, mod), {
-                disabled: this.busy,
-              })
-            )
+            : null
         )
       );
     } else {
@@ -1234,9 +1388,25 @@ export default class Modman extends View {
         mod.isSymlink
           ? div().text_size(11).text_color(t.ansi4 ?? t.accent).child(`Symlink → ${mod.symlinkTarget ?? "?"}`)
           : null,
-        div().text_size(11).text_color(t.dim).child(`Path: ${mod.path}`),
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(div().flex_none().text_size(11).text_color(t.dim).child("Path:"))
+          .child(
+            this.textLink(t, "mm-open-path", `${mod.path} ↗`, (_e, cx) => this.onOpenFolder(cx, mod), {
+              dim: true,
+              truncate: true,
+              tooltip: "Open folder in file manager",
+            })
+          ),
       ].filter(Boolean))
     );
+
+    const subtitleText = mod.shipped
+      ? "Built-in Herdr mod"
+      : source
+        ? `${shaDisplay}${mod.isSymlink ? " · symlink" : ""}`
+        : `${mod.fileCount} file(s) · local${mod.isSymlink ? " · symlink" : ""}`;
 
     return v_flex()
       .id("mm-detail-scroll")
@@ -1248,28 +1418,36 @@ export default class Modman extends View {
       .overflow_y_scrollbar()
       .child(
         v_flex()
-          .gap(8)
+          .gap(4)
           .child(
             h_flex()
               .items_center()
               .justify_between()
-              .gap(8)
+              .gap(10)
               .child(
                 h_flex()
+                  .flex_1()
+                  .min_w(0)
                   .gap(8)
                   .items_center()
-                  .child(div().text_size(17).font_semibold().text_color(t.foreground).child(mod.name))
+                  .child(
+                    div()
+                      .min_w(0)
+                      .truncate()
+                      .text_size(17)
+                      .font_semibold()
+                      .text_color(t.foreground)
+                      .child(mod.name)
+                  )
                   .when(mod.isSelf, (el) => el.child(this.badge(t, "Self", t.accent)))
                   .when(mod.shipped, (el) => el.child(this.badge(t, "Shipped", t.muted)))
                   .when(!mod.enabled, (el) => el.child(this.badge(t, "Disabled", t.dim)))
                   .when(mod.hasUpdate, (el) => el.child(this.badge(t, "Update Available", t.accent)))
                   .when(mod.needsSync, (el) => el.child(this.badge(t, "Needs Sync", t.ansi3 ?? t.done)))
               )
-              .child(div().text_size(11.5).text_color(t.dim).child(shaDisplay))
+              .child(h_flex().flex_none().gap(8).items_center().children(headerControls))
           )
-          .when(actionButtons.length > 0, (el) =>
-            el.child(h_flex().gap(6).flex_wrap().children(actionButtons))
-          )
+          .child(div().text_size(11.5).text_color(t.dim).child(subtitleText))
       )
       .children(cards);
   }
@@ -1546,7 +1724,8 @@ export default class Modman extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
-          if (this.confirmDelete) this.confirmDelete = null;
+          if (this.actionMenuOpen) this.actionMenuOpen = false;
+          else if (this.confirmDelete) this.confirmDelete = null;
           else if (this.pendingForceUpdate) this.pendingForceUpdate = null;
           else if (this.installMode) this.installMode = false;
           else closeOverlay(props()?.overlay);
