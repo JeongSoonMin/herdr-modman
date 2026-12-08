@@ -239,6 +239,45 @@ export async function restoreBackupDir(name) {
   return dest;
 }
 
+export async function cleanupTmpDir() {
+  const dir = tmpRoot();
+  try {
+    if (!(await fs.exists(dir))) return;
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    for (const entry of entries) {
+      await removeDirRecursive(joinPath(dir, entry.name)).catch(() => {});
+    }
+  } catch {
+    // Ignore cleanup failures if tmp directory is absent or locked.
+  }
+}
+
+export async function atomicSwapDir(stageDir, targetDir) {
+  assertSafeAppSubpath(stageDir);
+  assertSafeAppSubpath(targetDir);
+  let r;
+  if (window()?.platform === "windows") {
+    r = await exec(
+      "powershell",
+      [
+        "-NoProfile",
+        "-Command",
+        "if (Test-Path -LiteralPath $args[0]) { Remove-Item -LiteralPath $args[0] -Recurse -Force }; Move-Item -LiteralPath $args[1] -Destination $args[0]",
+        targetDir,
+        stageDir,
+      ],
+      { timeout: 15000 }
+    );
+  } else {
+    r = await exec("sh", ["-c", 'rm -rf "$1" && mv "$2" "$1"', "modman-swap", targetDir, stageDir], {
+      timeout: 15000,
+    });
+  }
+  if (r.code !== 0) {
+    throw new Error((r.stderr || r.stdout || `Swap failed with code ${r.code}`).trim());
+  }
+}
+
 export async function writeJsonFile(filePath, obj) {
   await fs.mkdir(parentDir(filePath), { recursive: true });
   await fs.writeFile(filePath, `${JSON.stringify(obj, null, 2)}\n`);

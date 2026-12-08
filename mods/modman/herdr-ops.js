@@ -1,8 +1,10 @@
 import * as fs from "fs/promises";
 import { appHome, exec, home, notify, readTextFile } from "herdr";
 import {
+  atomicSwapDir,
   backupsRoot,
   backupModDir,
+  cleanupTmpDir,
   copyDirRecursive,
   dataRoot,
   diffHashes,
@@ -17,8 +19,10 @@ import {
   removeDirRecursive,
   restoreBackupDir,
   saveState,
+  tmpRoot,
   writeJsonFile,
 } from "./store.js";
+export { cleanupTmpDir };
 import {
   checkRemoteUpdate,
   cloneAndInspectRepo,
@@ -818,23 +822,18 @@ export async function updateMod(name, state, { force = false } = {}) {
       throw new Error(`Could not match "${name}" in upstream repository.`);
     }
 
-    const previousSha = meta.installedSha ?? null;
-    await backupModDir(name);
-    await removeDirRecursive(modDir);
-    await copyDirRecursive(chosen.absPath, modDir, { skipIgnored: true });
-
-    const health = await checkModHealth(modDir);
-    if (!health.ok) {
-      await restoreBackupDir(name);
+    const preHealth = await checkModHealth(chosen.absPath);
+    if (!preHealth.ok) {
       return {
         ok: false,
-        rolledBack: true,
-        error: `Update failed herdr-app check and was rolled back:\n${health.output}`,
+        rolledBack: false,
+        error: `Update failed herdr-app check:\n${preHealth.output}`,
       };
     }
 
-    const nextHash = await hashDirectory(modDir);
-    state.mods[name] = {
+    const previousSha = meta.installedSha ?? null;
+    const nextHash = await hashDirectory(chosen.absPath);
+    const nextMeta = {
       ...meta,
       source: {
         ...meta.source,
@@ -851,6 +850,55 @@ export async function updateMod(name, state, { force = false } = {}) {
       backupAt: Date.now(),
       lastError: null,
     };
+
+    await backupModDir(name);
+
+    if (name === SELF_MOD_NAME) {
+      // Stage files outside mods/modman, save state & clean cloneDir BEFORE swapping,
+      // because writing into mods/modman triggers Herdr hot-reload and cancels this task.
+      const stageDir = joinPath(tmpRoot(), `stage-${Date.now()}`);
+      await copyDirRecursive(chosen.absPath, stageDir, { skipIgnored: true });
+      await removeDirRecursive(inspection.cloneDir).catch(() => {});
+
+      state.mods[name] = nextMeta;
+      await saveState(state);
+
+      notify({
+        title: `Updated ${name}`,
+        body: inspection.commitSha ? `Commit ${inspection.commitSha.slice(0, 7)}` : undefined,
+        level: "success",
+      });
+
+      try {
+        await atomicSwapDir(stageDir, modDir);
+      } catch (err) {
+        state.mods[name] = meta;
+        await saveState(state).catch(() => {});
+        await removeDirRecursive(stageDir).catch(() => {});
+        throw err;
+      }
+
+      return {
+        ok: true,
+        sha: inspection.commitSha,
+        health: preHealth,
+      };
+    }
+
+    await removeDirRecursive(modDir);
+    await copyDirRecursive(chosen.absPath, modDir, { skipIgnored: true });
+
+    const health = await checkModHealth(modDir);
+    if (!health.ok) {
+      await restoreBackupDir(name);
+      return {
+        ok: false,
+        rolledBack: true,
+        error: `Update failed herdr-app check and was rolled back:\n${health.output}`,
+      };
+    }
+
+    state.mods[name] = nextMeta;
     await saveState(state);
 
     notify({
@@ -870,7 +918,9 @@ export async function updateMod(name, state, { force = false } = {}) {
 }
 
 export async function updateAllMods(modList, state, onProgress = null) {
-  const targets = modList.filter((m) => m.enabled && !m.shipped && !m.isSymlink && m.hasUpdate);
+  const targets = modList
+    .filter((m) => m.enabled && !m.shipped && !m.isSymlink && m.hasUpdate)
+    .sort((a, b) => Number(a.isSelf) - Number(b.isSelf));
   const updated = [];
   const skippedModified = [];
   const failed = [];
@@ -915,10 +965,45 @@ export async function rollbackMod(name, state) {
   if (await isSymlinkPath(modDir)) {
     throw new Error(`Cannot roll back symlinked mod "${name}".`);
   }
+
+  const meta = state.mods?.[name] ?? {};
+  if (name === SELF_MOD_NAME) {
+    const backupDir = joinPath(backupsRoot(), name);
+    if (!(await fs.exists(backupDir))) {
+      throw new Error(`No backup found for "${name}"`);
+    }
+    const health = await checkModHealth(backupDir);
+    const hashed = await hashDirectory(backupDir);
+    const stageDir = joinPath(tmpRoot(), `stage-rb-${Date.now()}`);
+    await copyDirRecursive(backupDir, stageDir, { skipIgnored: true });
+
+    state.mods[name] = {
+      ...meta,
+      installedSha: meta.backupSha ?? meta.installedSha ?? null,
+      hashes: hashed,
+      lastError: health.ok ? null : health.output,
+    };
+    await saveState(state);
+    notify({
+      title: `Rolled back ${name}`,
+      body: meta.backupSha ? `Restored ${meta.backupSha.slice(0, 7)}` : "Restored previous backup",
+      level: health.ok ? "info" : "warning",
+    });
+
+    try {
+      await atomicSwapDir(stageDir, modDir);
+    } catch (err) {
+      state.mods[name] = meta;
+      await saveState(state).catch(() => {});
+      await removeDirRecursive(stageDir).catch(() => {});
+      throw err;
+    }
+    return { ok: health.ok, health };
+  }
+
   await restoreBackupDir(name);
   const health = await checkModHealth(modDir);
   const hashed = await hashDirectory(modDir);
-  const meta = state.mods?.[name] ?? {};
   state.mods[name] = {
     ...meta,
     installedSha: meta.backupSha ?? meta.installedSha ?? null,

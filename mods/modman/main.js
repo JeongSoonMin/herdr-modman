@@ -7,6 +7,7 @@ import {
   adoptDetectedGit,
   checkModHealth,
   checkUpdatesForMods,
+  cleanupTmpDir,
   deleteMod,
   disableMod,
   enableMod,
@@ -104,6 +105,7 @@ export default class Modman extends View {
     if (checking()) return;
 
     this.runTask(cx, "Scanning mods…", async () => {
+      await cleanupTmpDir();
       await this.reload();
     });
   }
