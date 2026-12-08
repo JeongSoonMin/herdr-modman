@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { checking, closeOverlay, props, theme } from "herdr";
-import { defaultState } from "./store.js";
+import { defaultState, saveState } from "./store.js";
 import { discoverCommunityMods } from "./sources.js";
 import {
   adoptDetectedGit,
@@ -13,8 +13,11 @@ import {
   enableMod,
   installModFromSource,
   linkModSource,
+  openFolderInOS,
   rollbackMod,
   scanAllMods,
+  setAutoCheck,
+  shouldAutoCheck,
   unlinkModSource,
   updateAllMods,
   updateMod,
@@ -107,6 +110,20 @@ export default class Modman extends View {
     this.runTask(cx, "Scanning mods…", async () => {
       await cleanupTmpDir();
       await this.reload();
+      if (shouldAutoCheck(this.state, this.mods)) {
+        this.busyLabel = "Auto-checking updates…";
+        cx.notify();
+        const res = await checkUpdatesForMods(this.mods, this.state);
+        this.state.settings.lastAutoCheckAt = Date.now();
+        await saveState(this.state);
+        await this.reload();
+        if (res.updatesFound > 0) {
+          this.statusMessage = {
+            level: "info",
+            text: `Auto-check found ${res.updatesFound} update(s) available.`,
+          };
+        }
+      }
     });
   }
 
@@ -333,11 +350,16 @@ export default class Modman extends View {
     const raw = this.linkUrl.trim();
     if (!raw) return;
     this.runTask(cx, `Linking ${mod.name}…`, async () => {
-      await linkModSource(mod.name, raw, this.state);
+      const res = await linkModSource(mod.name, raw, this.state);
       this.linkUrl = "";
       this.linkInput.set_value("");
       await this.reload();
-      this.statusMessage = { level: "success", text: `Linked "${mod.name}" to ${raw}.` };
+      this.statusMessage = res.needsSync
+        ? {
+            level: "info",
+            text: `Linked "${mod.name}" — click "Sync Latest" to align with upstream (${shortSha(res.meta?.remoteSha)}).`,
+          }
+        : { level: "success", text: `Linked "${mod.name}" to ${raw}.` };
     });
   }
 
@@ -375,7 +397,30 @@ export default class Modman extends View {
       this.statusMessage = {
         level: "success",
         text: `Installed "${res.name}"` +
-          (res.keyConflicts?.length ? ` (${res.keyConflicts.length} key conflict(s) skipped)` : "."),
+          (res.keyConflicts?.length ? ` (${res.keyConflicts.length} key conflict(s) skipped)` : "") +
+          (res.hasRecipe ? " (see RECIPE.md for layout/dependency notes)" : "."),
+      };
+    });
+  }
+
+  onOpenFolder(cx, mod) {
+    cx.spawn(async (cx) => {
+      try {
+        await openFolderInOS(mod.path);
+      } catch (err) {
+        this.statusMessage = { level: "error", text: String(err?.message ?? err) };
+        cx.notify();
+      }
+    });
+  }
+
+  onToggleAutoCheck(cx) {
+    const next = this.state?.settings?.autoCheck === false;
+    this.runTask(cx, "Saving setting…", async () => {
+      await setAutoCheck(next, this.state);
+      this.statusMessage = {
+        level: "info",
+        text: `Startup auto-check ${next ? "enabled (1h cooldown)" : "disabled"}.`,
       };
     });
   }
@@ -630,6 +675,8 @@ export default class Modman extends View {
               this.selectedName = mod.name;
               this.confirmDelete = null;
               this.pendingForceUpdate = null;
+              this.linkUrl = "";
+              this.linkInput.set_value("");
               cx.notify();
             })
             .child(
@@ -652,6 +699,7 @@ export default class Modman extends View {
                     .gap(4)
                     .flex_none()
                     .when(mod.hasUpdate, (el) => el.child(this.badge(t, "Update", t.accent)))
+                    .when(mod.needsSync, (el) => el.child(this.badge(t, "Sync", t.ansi3 ?? t.done)))
                     .when(mod.locallyModified, (el) => el.child(this.badge(t, "Modified", t.ansi3 ?? t.done)))
                     .when(!mod.enabled, (el) => el.child(this.badge(t, "Disabled", t.dim)))
                     .when(mod.shipped, (el) => el.child(this.badge(t, "Shipped", t.muted)))
@@ -729,9 +777,11 @@ export default class Modman extends View {
     const deletePending = this.confirmDelete?.name === mod.name ? this.confirmDelete : null;
 
     const shaDisplay = source
-      ? mod.hasUpdate
-        ? `${shortSha(meta.installedSha)} → ${shortSha(meta.remoteSha)}`
-        : shortSha(meta.installedSha)
+      ? mod.needsSync
+        ? "linked · unsynced"
+        : mod.hasUpdate
+          ? `${shortSha(meta.installedSha)} → ${shortSha(meta.remoteSha)}`
+          : shortSha(meta.installedSha)
       : "untracked";
 
     const actionButtons = [];
@@ -744,10 +794,24 @@ export default class Modman extends View {
               disabled: this.busy,
             })
           );
+        } else if (mod.needsSync) {
+          actionButtons.push(
+            this.btn(t, "mm-act-sync", "Sync Latest", (_e, cx) => this.onUpdateSingle(cx, mod, false), {
+              primary: true,
+              disabled: this.busy,
+              tooltip: "Download latest upstream commit to establish local tracking baseline",
+            })
+          );
         } else {
           actionButtons.push(
             this.btn(t, "mm-act-check-up", "Check Update", (_e, cx) => this.onCheckSingleUpdate(cx, mod), {
               disabled: this.busy,
+            })
+          );
+          actionButtons.push(
+            this.btn(t, "mm-act-reinstall", "Reinstall", (_e, cx) => this.onUpdateSingle(cx, mod, false), {
+              disabled: this.busy,
+              tooltip: "Re-download latest upstream files for this mod",
             })
           );
         }
@@ -780,6 +844,11 @@ export default class Modman extends View {
         );
       }
       actionButtons.push(
+        this.btn(t, "mm-act-folder", "Open Folder", (_e, cx) => this.onOpenFolder(cx, mod), {
+          tooltip: mod.path,
+        })
+      );
+      actionButtons.push(
         this.btn(
           t,
           "mm-act-delete",
@@ -795,6 +864,12 @@ export default class Modman extends View {
           },
           { danger: true, disabled: this.busy }
         )
+      );
+    } else {
+      actionButtons.push(
+        this.btn(t, "mm-act-folder", "Open Folder", (_e, cx) => this.onOpenFolder(cx, mod), {
+          tooltip: mod.path,
+        })
       );
     }
 
@@ -1019,6 +1094,13 @@ export default class Modman extends View {
           ].filter(Boolean),
           h_flex()
             .gap(6)
+            .when(Boolean(source.webUrl && meta?.hasRecipe), (el) =>
+              el.child(
+                this.btn(t, "mm-open-recipe", "RECIPE.md ↗", (_e, cx) =>
+                  cx.open_url(`${source.webUrl}/blob/${source.branch || "HEAD"}/RECIPE.md`)
+                )
+              )
+            )
             .when(Boolean(source.webUrl), (el) =>
               el.child(
                 this.btn(t, "mm-open-repo", "GitHub ↗", (_e, cx) => cx.open_url(source.webUrl))
@@ -1162,6 +1244,7 @@ export default class Modman extends View {
                   .when(mod.shipped, (el) => el.child(this.badge(t, "Shipped", t.muted)))
                   .when(!mod.enabled, (el) => el.child(this.badge(t, "Disabled", t.dim)))
                   .when(mod.hasUpdate, (el) => el.child(this.badge(t, "Update Available", t.accent)))
+                  .when(mod.needsSync, (el) => el.child(this.badge(t, "Needs Sync", t.ansi3 ?? t.done)))
               )
               .child(div().text_size(11.5).text_color(t.dim).child(shaDisplay))
           )
@@ -1376,6 +1459,7 @@ export default class Modman extends View {
               : t.muted;
     }
 
+    const autoCheckOn = this.state?.settings?.autoCheck !== false;
     return h_flex()
       .h(32)
       .flex_none()
@@ -1386,7 +1470,29 @@ export default class Modman extends View {
       .border_t(1)
       .border_color(t.border)
       .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(statusColor).child(statusText))
-      .child(div().flex_none().text_size(11).text_color(t.dim).child("Esc to close"));
+      .child(
+        h_flex()
+          .flex_none()
+          .gap(10)
+          .items_center()
+          .child(
+            h_flex()
+              .id("mm-autocheck-toggle")
+              .px(7)
+              .h(20)
+              .items_center()
+              .rounded(4)
+              .bg(t.surface ?? t.hover)
+              .text_size(10.5)
+              .text_color(autoCheckOn ? t.foreground : t.dim)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .tooltip("Check tracked mods automatically on open (1h cooldown)")
+              .on_click((_e, cx) => this.onToggleAutoCheck(cx))
+              .child(autoCheckOn ? "Auto-check: On" : "Auto-check: Off")
+          )
+          .child(div().text_size(11).text_color(t.dim).child("Esc to close"))
+      );
   }
 
   render() {

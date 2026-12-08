@@ -8,8 +8,8 @@ Manage all installed Herdr mods from a single `840×600` overlay without editing
 
 ## Features
 
-- **Installed Mods Overview:** Lists user mods, disabled mods, and built-in (shipped) mods with status badges (`Update`, `Modified`, `Disabled`, `Shipped`, `Symlink`), search, and filter tabs (`Installed`, `Updates`, `Disabled`, `Shipped`, `All`).
-- **Update All & Individual Update:** Checks linked GitHub / `herdr.dev/mods` repositories via `git ls-remote`, previews incoming commit summaries, and updates either a single mod or only the enabled mods that actually have updates (`Update All`).
+- **Installed Mods Overview:** Lists user mods, disabled mods, and built-in (shipped) mods with status badges (`Update`, `Sync`, `Modified`, `Disabled`, `Shipped`, `Symlink`), search, filter tabs (`Installed`, `Updates`, `Disabled`, `Shipped`, `All`), and an `Open Folder` shortcut.
+- **Update All & Individual Update:** Checks linked GitHub / `herdr.dev/mods` repositories (with subpath-aware checking for monorepos and a `git`-less GitHub REST API fallback), auto-checks on startup with a toggleable 1-hour cooldown, previews incoming commit summaries, and updates either a single mod (`Update` / `Sync Latest` / `Reinstall`) or only the enabled mods that actually have updates (`Update All`).
 - **Safe Updates, Verification & Rollback:**
   - Computes SHA-256 file hashes to detect local edits before overwriting (`Force Update` option if you want to overwrite anyway).
   - Backs up the previous version before updating and automatically runs `herdr-app check`—if validation fails, it rolls back automatically.
@@ -21,7 +21,7 @@ Manage all installed Herdr mods from a single `840×600` overlay without editing
 
 ## Prerequisites
 
-- `git` installed and available on `PATH`
+- `git` on `PATH` (optional for public GitHub repositories—`modman` automatically falls back to the GitHub REST API if `git` is unavailable)
 - `herdr-app` CLI (automatically linked at `~/.local/bin/herdr-app` by Herdr on macOS)
 
 ## Quick Install (via Herdr Agent)

@@ -1,9 +1,23 @@
 import * as fs from "fs/promises";
+import { Buffer } from "buffer";
 import { exec } from "herdr";
-import { joinPath, normalizePath, tmpRoot } from "./store.js";
+import { joinPath, normalizePath, parentDir, removeDirRecursive, tmpRoot } from "./store.js";
 
 const VALID_SLUG = /^[A-Za-z0-9_.-]+$/;
 const MOD_MARKER_FILES = ["main.js", "mod.json", "link.js"];
+const GH_HEADERS = {
+  Accept: "application/vnd.github+json",
+  "User-Agent": "herdr-modman",
+};
+
+export async function isGitAvailable() {
+  try {
+    const r = await exec("git", ["--version"], { timeout: 5000 });
+    return r.code === 0;
+  } catch {
+    return false;
+  }
+}
 
 function cleanRepoName(repo) {
   return String(repo ?? "").replace(/\.git$/i, "");
@@ -127,6 +141,33 @@ export function parseSourceInput(raw) {
   throw new Error(`Unsupported host "${host}". Use GitHub or herdr.dev/mods URLs.`);
 }
 
+export async function resolveSourceInput(raw) {
+  const direct = parseSourceInput(raw);
+  const trimmed = String(raw ?? "").trim();
+  const isHerdrUrl = /^(?:https?:\/\/)?(?:www\.)?herdr\.dev\/mods\//i.test(trimmed);
+  if (!isHerdrUrl) return direct;
+
+  try {
+    const pageUrl = trimmed.includes("://") ? trimmed : `https://${trimmed}`;
+    const res = await fetch(pageUrl, { headers: { "User-Agent": "herdr-modman" } });
+    if (!res.ok) return direct;
+    const html = await res.text();
+    const matches = html.match(/https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/tree\/[A-Za-z0-9_.-]+(?:\/[^\s"'<>)]*)?)?/gi) ?? [];
+    const filtered = matches.filter((u) => !/^https:\/\/github\.com\/herdrdev\/herdr(?:\/|$)/i.test(u));
+    const candidateUrl = filtered[0] ?? matches[0];
+    if (candidateUrl) {
+      const resolved = parseSourceInput(candidateUrl.replace(/[.,;]+$/, ""));
+      return {
+        ...resolved,
+        rawInput: direct.rawInput,
+      };
+    }
+  } catch {
+    // Fall back to direct herdr.dev/mods owner/repo mapping when offline or unparseable.
+  }
+  return direct;
+}
+
 export async function detectGitSource(modDir) {
   try {
     const inside = await exec("git", ["rev-parse", "--is-inside-work-tree"], { cwd: modDir });
@@ -173,15 +214,48 @@ export async function detectGitSource(modDir) {
   }
 }
 
-async function fetchIncomingCommits(owner, repo, installedSha, remoteSha) {
-  const headers = {
-    Accept: "application/vnd.github+json",
-    "User-Agent": "herdr-modman",
-  };
+export async function fetchSubpathLatestSha(source) {
+  if (!source?.owner || !source?.repo) return null;
   try {
+    const params = ["per_page=1"];
+    if (source.branch) params.push(`sha=${encodeURIComponent(source.branch)}`);
+    if (source.subpath) params.push(`path=${encodeURIComponent(source.subpath)}`);
+    const url = `https://api.github.com/repos/${source.owner}/${source.repo}/commits?${params.join("&")}`;
+    const res = await fetch(url, { headers: GH_HEADERS });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const sha = Array.isArray(data) ? data[0]?.sha : null;
+    return typeof sha === "string" && /^[0-9a-f]{40}$/i.test(sha) ? sha.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchIncomingCommits(owner, repo, installedSha, remoteSha, subpath = null) {
+  try {
+    if (subpath) {
+      const listUrl = `https://api.github.com/repos/${owner}/${repo}/commits?sha=${encodeURIComponent(remoteSha)}&path=${encodeURIComponent(subpath)}&per_page=6`;
+      const res = await fetch(listUrl, { headers: GH_HEADERS });
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data)) {
+          const out = [];
+          for (const c of data) {
+            if (installedSha && String(c.sha ?? "").toLowerCase() === installedSha.toLowerCase()) break;
+            out.push({
+              sha: String(c.sha ?? "").slice(0, 7),
+              message: String(c.commit?.message ?? "").split("\n")[0],
+              date: c.commit?.author?.date ?? null,
+            });
+            if (out.length >= 5) break;
+          }
+          return out;
+        }
+      }
+    }
     if (installedSha && remoteSha) {
       const compareUrl = `https://api.github.com/repos/${owner}/${repo}/compare/${installedSha}...${remoteSha}`;
-      const res = await fetch(compareUrl, { headers });
+      const res = await fetch(compareUrl, { headers: GH_HEADERS });
       if (res.ok) {
         const data = await res.json();
         const commits = Array.isArray(data?.commits) ? data.commits : [];
@@ -195,7 +269,7 @@ async function fetchIncomingCommits(owner, repo, installedSha, remoteSha) {
       }
     }
     const listUrl = `https://api.github.com/repos/${owner}/${repo}/commits?sha=${encodeURIComponent(remoteSha)}&per_page=5`;
-    const res = await fetch(listUrl, { headers });
+    const res = await fetch(listUrl, { headers: GH_HEADERS });
     if (!res.ok) return [];
     const data = await res.json();
     if (!Array.isArray(data)) return [];
@@ -210,23 +284,120 @@ async function fetchIncomingCommits(owner, repo, installedSha, remoteSha) {
 }
 
 export async function checkRemoteUpdate(source, installedSha) {
-  const ref = source.branch ? `refs/heads/${source.branch}` : "HEAD";
-  const r = await exec("git", ["ls-remote", source.repoUrl, ref], { timeout: 15000 });
-  if (r.code !== 0) {
-    const err = (r.stderr || r.stdout || "git ls-remote failed").trim();
-    throw new Error(err);
+  let remoteSha = null;
+  let viaApi = false;
+  let gitErr = null;
+
+  if (source.subpath && source.owner && source.repo) {
+    remoteSha = await fetchSubpathLatestSha(source);
+    if (remoteSha) viaApi = true;
   }
-  const firstLine = r.stdout.trim().split(/\r?\n/)[0] ?? "";
-  const shaMatch = /^([0-9a-f]{40})\b/i.exec(firstLine);
-  if (!shaMatch) {
-    throw new Error(`Could not resolve remote ref "${ref}" for ${source.repoUrl}`);
+
+  if (!remoteSha) {
+    const ref = source.branch ? `refs/heads/${source.branch}` : "HEAD";
+    try {
+      const r = await exec("git", ["ls-remote", source.repoUrl, ref], { timeout: 15000 });
+      if (r.code === 0) {
+        const firstLine = r.stdout.trim().split(/\r?\n/)[0] ?? "";
+        const shaMatch = /^([0-9a-f]{40})\b/i.exec(firstLine);
+        if (shaMatch) remoteSha = shaMatch[1].toLowerCase();
+        else gitErr = `Could not resolve remote ref "${ref}" for ${source.repoUrl}`;
+      } else {
+        gitErr = (r.stderr || r.stdout || "git ls-remote failed").trim();
+      }
+    } catch (err) {
+      gitErr = String(err?.message ?? err ?? "git unavailable");
+    }
   }
-  const remoteSha = shaMatch[1].toLowerCase();
+
+  if (!remoteSha && source.owner && source.repo) {
+    remoteSha = await fetchSubpathLatestSha(source);
+    if (remoteSha) viaApi = true;
+  }
+
+  if (!remoteSha) {
+    throw new Error(gitErr || `Failed to check remote updates for ${source.repoUrl}`);
+  }
+
   const hasUpdate = Boolean(remoteSha && installedSha && remoteSha !== installedSha.toLowerCase());
   const commits = hasUpdate && source.owner && source.repo
-    ? await fetchIncomingCommits(source.owner, source.repo, installedSha, remoteSha)
+    ? await fetchIncomingCommits(source.owner, source.repo, installedSha, remoteSha, source.subpath)
     : [];
-  return { remoteSha, hasUpdate, commits };
+  return { remoteSha, hasUpdate, commits, viaApi };
+}
+
+async function downloadRepoViaGitHubApi(source, cloneDir) {
+  const { owner, repo } = source;
+  let branch = source.branch;
+  if (!branch) {
+    const repoRes = await fetch(`https://api.github.com/repos/${owner}/${repo}`, { headers: GH_HEADERS });
+    if (!repoRes.ok) {
+      throw new Error(`GitHub API repo lookup failed (${repoRes.status})`);
+    }
+    const repoInfo = await repoRes.json();
+    branch = repoInfo?.default_branch ?? "main";
+  }
+
+  const commitRes = await fetch(
+    `https://api.github.com/repos/${owner}/${repo}/commits/${encodeURIComponent(branch)}`,
+    { headers: GH_HEADERS }
+  );
+  if (!commitRes.ok) {
+    throw new Error(`GitHub API commit lookup failed (${commitRes.status})`);
+  }
+  const commitData = await commitRes.json();
+  const commitSha = String(commitData?.sha ?? "").toLowerCase();
+  if (!commitSha) throw new Error("GitHub API did not return a commit SHA.");
+
+  const treeRes = await fetch(
+    `https://api.github.com/repos/${owner}/${repo}/git/trees/${commitSha}?recursive=1`,
+    { headers: GH_HEADERS }
+  );
+  if (!treeRes.ok) {
+    throw new Error(`GitHub API tree lookup failed (${treeRes.status})`);
+  }
+  const treeData = await treeRes.json();
+  const tree = Array.isArray(treeData?.tree) ? treeData.tree : [];
+
+  const normSubpath = source.subpath ? normalizePath(source.subpath) : null;
+  const blobs = tree.filter((item) => {
+    if (item.type !== "blob" || !item.path) return false;
+    const p = item.path;
+    if (p.startsWith(".git/") || p.includes("/node_modules/") || p.startsWith("node_modules/")) return false;
+    if (p === "preview.png") return false;
+    if (normSubpath) {
+      return p.startsWith(`${normSubpath}/`) || p === "keys.json" || p === "RECIPE.md";
+    }
+    return p.startsWith("mods/") || !p.includes("/");
+  });
+
+  await fs.mkdir(cloneDir, { recursive: true });
+  const concurrency = 5;
+  let idx = 0;
+
+  async function worker() {
+    while (idx < blobs.length) {
+      const blob = blobs[idx++];
+      const blobRes = await fetch(
+        `https://api.github.com/repos/${owner}/${repo}/git/blobs/${blob.sha}`,
+        { headers: GH_HEADERS }
+      );
+      if (!blobRes.ok) {
+        throw new Error(`GitHub API blob download failed (${blobRes.status}) for ${blob.path}`);
+      }
+      const blobData = await blobRes.json();
+      const content = String(blobData?.content ?? "").replace(/\s+/g, "");
+      const bytes = blobData?.encoding === "base64"
+        ? Buffer.from(content, "base64")
+        : Buffer.from(String(blobData?.content ?? ""), "utf8");
+      const dest = joinPath(cloneDir, blob.path);
+      await fs.mkdir(parentDir(dest), { recursive: true });
+      await fs.writeFile(dest, bytes);
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, blobs.length)) }, worker));
+  return { commitSha, branch, viaApi: true };
 }
 
 async function hasModMarker(dir) {
@@ -252,78 +423,104 @@ export async function cloneAndInspectRepo(source, targetModName = null) {
     `clone-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
   );
 
-  const args = ["clone", "--depth", "1"];
-  if (source.branch) args.push("--branch", source.branch);
-  args.push(source.repoUrl, cloneDir);
+  let commitSha = null;
+  let branch = source.branch;
+  let viaApi = false;
 
-  const cloneRes = await exec("git", args, { timeout: 60000 });
-  if (cloneRes.code !== 0) {
-    throw new Error((cloneRes.stderr || cloneRes.stdout || "git clone failed").trim());
-  }
+  try {
+    const args = ["clone", "--depth", "1"];
+    if (source.branch) args.push("--branch", source.branch);
+    args.push(source.repoUrl, cloneDir);
 
-  const [shaRes, branchRes] = await Promise.all([
-    exec("git", ["rev-parse", "HEAD"], { cwd: cloneDir }),
-    exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: cloneDir }),
-  ]);
-  const commitSha = shaRes.code === 0 ? shaRes.stdout.trim().toLowerCase() : null;
-  const rawBranch = branchRes.code === 0 ? branchRes.stdout.trim() : null;
-  const branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : source.branch;
-
-  const candidates = [];
-  if (source.subpath) {
-    const absPath = joinPath(cloneDir, source.subpath);
-    if (!(await fs.exists(absPath).catch(() => false))) {
-      throw new Error(`Subpath "${source.subpath}" was not found in repository.`);
+    let gitCloneErr = null;
+    try {
+      const cloneRes = await exec("git", args, { timeout: 60000 });
+      if (cloneRes.code === 0) {
+        const [shaRes, branchRes] = await Promise.all([
+          exec("git", ["rev-parse", "HEAD"], { cwd: cloneDir }),
+          exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: cloneDir }),
+        ]);
+        commitSha = shaRes.code === 0 ? shaRes.stdout.trim().toLowerCase() : null;
+        const rawBranch = branchRes.code === 0 ? branchRes.stdout.trim() : null;
+        branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : source.branch;
+      } else {
+        gitCloneErr = (cloneRes.stderr || cloneRes.stdout || "git clone failed").trim();
+      }
+    } catch (err) {
+      gitCloneErr = String(err?.message ?? err ?? "git unavailable");
     }
-    if (!(await hasModMarker(absPath))) {
-      throw new Error(`Subpath "${source.subpath}" does not contain main.js, mod.json, or link.js.`);
-    }
-    candidates.push({
-      name: targetModName || basenameOf(source.subpath),
-      subpath: normalizePath(source.subpath),
-      absPath,
-    });
-  } else {
-    const modsDir = joinPath(cloneDir, "mods");
-    if (await fs.exists(modsDir).catch(() => false)) {
-      const entries = await fs.readdir(modsDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const absPath = joinPath(modsDir, entry.name);
-        if (await hasModMarker(absPath)) {
-          candidates.push({
-            name: targetModName && entries.length === 1 ? targetModName : entry.name,
-            subpath: `mods/${entry.name}`,
-            absPath,
-          });
-        }
+
+    if (gitCloneErr) {
+      if (source.owner && source.repo) {
+        const apiRes = await downloadRepoViaGitHubApi(source, cloneDir);
+        commitSha = apiRes.commitSha;
+        branch = apiRes.branch;
+        viaApi = true;
+      } else {
+        throw new Error(gitCloneErr);
       }
     }
-    if (candidates.length === 0 && (await hasModMarker(cloneDir))) {
-      const fallbackName = (source.repo ?? "mod").replace(/^herdr-/, "");
+
+    const candidates = [];
+    if (source.subpath) {
+      const absPath = joinPath(cloneDir, source.subpath);
+      if (!(await fs.exists(absPath).catch(() => false))) {
+        throw new Error(`Subpath "${source.subpath}" was not found in repository.`);
+      }
+      if (!(await hasModMarker(absPath))) {
+        throw new Error(`Subpath "${source.subpath}" does not contain main.js, mod.json, or link.js.`);
+      }
       candidates.push({
-        name: targetModName || fallbackName,
-        subpath: "",
-        absPath: cloneDir,
+        name: targetModName || basenameOf(source.subpath),
+        subpath: normalizePath(source.subpath),
+        absPath,
       });
+    } else {
+      const modsDir = joinPath(cloneDir, "mods");
+      if (await fs.exists(modsDir).catch(() => false)) {
+        const entries = await fs.readdir(modsDir, { withFileTypes: true });
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          const absPath = joinPath(modsDir, entry.name);
+          if (await hasModMarker(absPath)) {
+            candidates.push({
+              name: targetModName && entries.length === 1 ? targetModName : entry.name,
+              subpath: `mods/${entry.name}`,
+              absPath,
+            });
+          }
+        }
+      }
+      if (candidates.length === 0 && (await hasModMarker(cloneDir))) {
+        const fallbackName = (source.repo ?? "mod").replace(/^herdr-/, "");
+        candidates.push({
+          name: targetModName || fallbackName,
+          subpath: "",
+          absPath: cloneDir,
+        });
+      }
     }
+
+    candidates.sort((a, b) => a.name.localeCompare(b.name));
+
+    const rootKeys = joinPath(cloneDir, "keys.json");
+    const hasKeysJson = await fs.exists(rootKeys).catch(() => false);
+    const hasRecipe = await fs.exists(joinPath(cloneDir, "RECIPE.md")).catch(() => false);
+
+    return {
+      cloneDir,
+      commitSha,
+      branch,
+      viaApi,
+      candidates,
+      hasKeysJson,
+      keysJsonPath: hasKeysJson ? rootKeys : null,
+      hasRecipe,
+    };
+  } catch (err) {
+    await removeDirRecursive(cloneDir).catch(() => {});
+    throw err;
   }
-
-  candidates.sort((a, b) => a.name.localeCompare(b.name));
-
-  const rootKeys = joinPath(cloneDir, "keys.json");
-  const hasKeysJson = await fs.exists(rootKeys).catch(() => false);
-  const hasRecipe = await fs.exists(joinPath(cloneDir, "RECIPE.md")).catch(() => false);
-
-  return {
-    cloneDir,
-    commitSha,
-    branch,
-    candidates,
-    hasKeysJson,
-    keysJsonPath: hasKeysJson ? rootKeys : null,
-    hasRecipe,
-  };
 }
 
 export async function discoverCommunityMods(query = "") {

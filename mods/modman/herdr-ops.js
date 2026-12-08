@@ -7,6 +7,7 @@ import {
   cleanupTmpDir,
   copyDirRecursive,
   dataRoot,
+  defaultSettings,
   diffHashes,
   disabledRoot,
   hasBackupDir,
@@ -14,6 +15,7 @@ import {
   isSymlinkPath,
   joinPath,
   loadState,
+  openFolderInOS,
   readJsonFile,
   readSymlinkTarget,
   removeDirRecursive,
@@ -22,12 +24,13 @@ import {
   tmpRoot,
   writeJsonFile,
 } from "./store.js";
-export { cleanupTmpDir };
+export { cleanupTmpDir, openFolderInOS };
 import {
   checkRemoteUpdate,
   cloneAndInspectRepo,
   detectGitSource,
-  parseSourceInput,
+  fetchSubpathLatestSha,
+  resolveSourceInput,
 } from "./sources.js";
 
 export const SELF_MOD_NAME = "modman";
@@ -512,6 +515,7 @@ export async function scanAllMods(stateInput = null) {
     }
 
     const hasBackup = !shipped ? await hasBackupDir(entry.name) : false;
+    const needsSync = Boolean(meta?.source && !meta?.installedSha && meta?.remoteSha);
     const hasUpdate = Boolean(
       meta?.source &&
       meta?.installedSha &&
@@ -534,6 +538,7 @@ export async function scanAllMods(stateInput = null) {
       locallyModified,
       modifiedFiles,
       hasBackup,
+      needsSync,
       hasUpdate,
       references: {
         layouts: layoutRefs,
@@ -549,14 +554,42 @@ export async function scanAllMods(stateInput = null) {
     if (a.shipped !== b.shipped) return a.shipped ? 1 : -1;
     if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
     if (a.hasUpdate !== b.hasUpdate) return a.hasUpdate ? -1 : 1;
+    if (a.needsSync !== b.needsSync) return a.needsSync ? -1 : 1;
     return a.name.localeCompare(b.name);
   });
 
   return { mods, state };
 }
 
+export function shouldAutoCheck(state, modList, cooldownMs = 3600000) {
+  if (state?.settings?.autoCheck === false) return false;
+  const hasTracked = Array.isArray(modList) && modList.some((m) => !m.shipped && m.meta?.source);
+  if (!hasTracked) return false;
+  const last = state?.settings?.lastAutoCheckAt;
+  if (typeof last !== "number" || !Number.isFinite(last)) return true;
+  return Date.now() - last >= cooldownMs;
+}
+
+export async function setAutoCheck(enabled, state) {
+  state.settings = {
+    ...defaultSettings(),
+    ...(state.settings ?? {}),
+    autoCheck: Boolean(enabled),
+  };
+  await saveState(state);
+  return state.settings;
+}
+
+async function resolveEffectiveSha(source, branch, subpath, fallbackSha) {
+  if (subpath && source?.owner && source?.repo) {
+    const subSha = await fetchSubpathLatestSha({ ...source, branch, subpath });
+    if (subSha) return subSha;
+  }
+  return fallbackSha;
+}
+
 export async function linkModSource(name, rawInput, state) {
-  const source = parseSourceInput(rawInput);
+  const source = await resolveSourceInput(rawInput);
   const modDir = joinPath(appHome(), "mods", name);
   const exists = await fs.exists(modDir).catch(() => false);
   const targetDir = exists ? modDir : joinPath(disabledRoot(), name);
@@ -570,7 +603,7 @@ export async function linkModSource(name, rawInput, state) {
     hashDirectory(targetDir),
   ]);
 
-  const installedSha = gitInfo?.sha ?? remote.remoteSha;
+  const installedSha = gitInfo?.sha ?? null;
   const hasUpdate = Boolean(installedSha && remote.remoteSha && installedSha !== remote.remoteSha);
   const commits = hasUpdate ? (await checkRemoteUpdate(source, installedSha)).commits : [];
 
@@ -584,7 +617,7 @@ export async function linkModSource(name, rawInput, state) {
     hashes: hashed,
   };
   await saveState(state);
-  return state.mods[name];
+  return { meta: state.mods[name], needsSync: !installedSha };
 }
 
 export async function adoptDetectedGit(name, detectedGit, state) {
@@ -669,7 +702,7 @@ export async function installModFromSource(
   state,
   { chosenSubpath = null, customName = null, mergeKeys = false } = {},
 ) {
-  const source = parseSourceInput(rawInput);
+  const source = await resolveSourceInput(rawInput);
   const inspection = await cloneAndInspectRepo(source, customName);
 
   try {
@@ -734,21 +767,25 @@ export async function installModFromSource(
       }
     }
 
+    const branch = inspection.branch || source.branch;
+    const subpath = chosen.subpath || null;
+    const effectiveSha = await resolveEffectiveSha(source, branch, subpath, inspection.commitSha);
     const hashed = await hashDirectory(destDir);
     state.mods[modName] = {
       source: {
         ...source,
-        branch: inspection.branch || source.branch,
-        subpath: chosen.subpath || null,
+        branch,
+        subpath,
       },
-      installedSha: inspection.commitSha,
-      remoteSha: inspection.commitSha,
+      installedSha: effectiveSha,
+      remoteSha: effectiveSha,
       remoteCommits: [],
       lastCheckedAt: Date.now(),
       hashes: hashed,
       hasBackup: false,
       backupSha: null,
       backupAt: null,
+      hasRecipe: inspection.hasRecipe,
       lastError: null,
     };
     await saveState(state);
@@ -764,6 +801,8 @@ export async function installModFromSource(
       name: modName,
       health,
       keyConflicts,
+      hasRecipe: inspection.hasRecipe,
+      viaApi: inspection.viaApi,
     };
   } finally {
     await removeDirRecursive(inspection.cloneDir).catch(() => {});
@@ -831,23 +870,27 @@ export async function updateMod(name, state, { force = false } = {}) {
       };
     }
 
+    const branch = inspection.branch || meta.source.branch;
+    const subpath = chosen.subpath || meta.source.subpath || null;
+    const effectiveSha = await resolveEffectiveSha(meta.source, branch, subpath, inspection.commitSha);
     const previousSha = meta.installedSha ?? null;
     const nextHash = await hashDirectory(chosen.absPath);
     const nextMeta = {
       ...meta,
       source: {
         ...meta.source,
-        branch: inspection.branch || meta.source.branch,
-        subpath: chosen.subpath || meta.source.subpath || null,
+        branch,
+        subpath,
       },
-      installedSha: inspection.commitSha,
-      remoteSha: inspection.commitSha,
+      installedSha: effectiveSha,
+      remoteSha: effectiveSha,
       remoteCommits: [],
       lastCheckedAt: Date.now(),
       hashes: nextHash,
       hasBackup: true,
       backupSha: previousSha,
       backupAt: Date.now(),
+      hasRecipe: inspection.hasRecipe,
       lastError: null,
     };
 
@@ -880,7 +923,7 @@ export async function updateMod(name, state, { force = false } = {}) {
 
       return {
         ok: true,
-        sha: inspection.commitSha,
+        sha: effectiveSha,
         health: preHealth,
       };
     }
@@ -903,13 +946,13 @@ export async function updateMod(name, state, { force = false } = {}) {
 
     notify({
       title: `Updated ${name}`,
-      body: inspection.commitSha ? `Commit ${inspection.commitSha.slice(0, 7)}` : undefined,
+      body: effectiveSha ? `Commit ${effectiveSha.slice(0, 7)}` : undefined,
       level: "success",
     });
 
     return {
       ok: true,
-      sha: inspection.commitSha,
+      sha: effectiveSha,
       health,
     };
   } finally {

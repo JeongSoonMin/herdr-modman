@@ -178,11 +178,19 @@ export function diffHashes(baselineFiles, currentFiles) {
   return modified;
 }
 
+export function defaultSettings() {
+  return {
+    autoCheck: true,
+    lastAutoCheckAt: null,
+  };
+}
+
 export function defaultState() {
   return {
     version: 1,
     mods: {},
     disabled: {},
+    settings: defaultSettings(),
   };
 }
 
@@ -192,10 +200,16 @@ export async function loadState() {
     if (!(await fs.exists(path))) return defaultState();
     const text = await fs.readFile(path, "utf8");
     const parsed = JSON.parse(text);
+    const rawSettings = parsed?.settings && typeof parsed.settings === "object" ? parsed.settings : {};
     return {
       version: 1,
       mods: parsed?.mods && typeof parsed.mods === "object" ? parsed.mods : {},
       disabled: parsed?.disabled && typeof parsed.disabled === "object" ? parsed.disabled : {},
+      settings: {
+        ...defaultSettings(),
+        autoCheck: rawSettings.autoCheck !== false,
+        lastAutoCheckAt: typeof rawSettings.lastAutoCheckAt === "number" ? rawSettings.lastAutoCheckAt : null,
+      },
     };
   } catch {
     return defaultState();
@@ -208,6 +222,10 @@ export async function saveState(state) {
     version: 1,
     mods: state?.mods ?? {},
     disabled: state?.disabled ?? {},
+    settings: {
+      ...defaultSettings(),
+      ...(state?.settings ?? {}),
+    },
   };
   await fs.writeFile(statePath(), `${JSON.stringify(payload, null, 2)}\n`);
 }
@@ -290,5 +308,14 @@ export async function readJsonFile(filePath, fallback = null) {
     return JSON.parse(text);
   } catch {
     return fallback;
+  }
+}
+
+export async function openFolderInOS(dirPath) {
+  const platform = window()?.platform;
+  const cmd = platform === "windows" ? "explorer" : platform === "macos" ? "open" : "xdg-open";
+  const r = await exec(cmd, [dirPath], { timeout: 10000 });
+  if (r.code !== 0 && platform !== "windows") {
+    throw new Error((r.stderr || r.stdout || `Failed to open ${dirPath}`).trim());
   }
 }
