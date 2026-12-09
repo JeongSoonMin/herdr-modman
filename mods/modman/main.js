@@ -1,13 +1,14 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, Popover } from "gpui-base";
 import { checking, closeOverlay, props, theme } from "herdr";
-import { defaultState, saveState } from "./store.js";
+import { defaultState, parentDir, saveState } from "./store.js";
 import { discoverCommunityMods } from "./sources.js";
 import {
   adoptDetectedGit,
   checkModHealth,
   checkUpdatesForMods,
   cleanupTmpDir,
+  deleteLayout,
   deleteMod,
   disableMod,
   enableMod,
@@ -71,6 +72,9 @@ export default class Modman extends View {
     this.busyLabel = "";
     this.statusMessage = null;
     this.confirmDelete = null;
+    this.layouts = [];
+    this.selectedLayoutName = null;
+    this.confirmDeleteLayout = null; // { name, deleteOrphans, cleanKeys } | null
     this.pendingForceUpdate = null;
     this.actionMenuOpen = false;
     this.lastCheckByMod = {};
@@ -141,10 +145,18 @@ export default class Modman extends View {
     const [res, agentSync] = await Promise.all([scanAllMods(), getAgentSyncStatus()]);
     this.mods = res.mods;
     this.state = res.state;
+    this.layouts = res.layouts ?? [];
     this.agentSyncEnabled = agentSync;
-    const visible = this.filteredMods();
-    if (!visible.some((m) => m.name === this.selectedName)) {
-      this.selectedName = visible[0]?.name ?? this.mods[0]?.name ?? null;
+    if (this.filterTab === "layouts") {
+      const visibleLayouts = this.filteredLayouts();
+      if (!visibleLayouts.some((l) => l.name === this.selectedLayoutName)) {
+        this.selectedLayoutName = visibleLayouts[0]?.name ?? null;
+      }
+    } else {
+      const visible = this.filteredMods();
+      if (!visible.some((m) => m.name === this.selectedName)) {
+        this.selectedName = visible[0]?.name ?? this.mods[0]?.name ?? null;
+      }
     }
   }
 
@@ -183,6 +195,14 @@ export default class Modman extends View {
     });
   }
 
+  filteredLayouts() {
+    const q = this.searchQuery.trim().toLowerCase();
+    return this.layouts.filter((l) => {
+      if (!q) return true;
+      return `${l.name} ${(l.mods ?? []).join(" ")}`.toLowerCase().includes(q);
+    });
+  }
+
   counts() {
     let installed = 0;
     let updates = 0;
@@ -197,7 +217,7 @@ export default class Modman extends View {
         if (m.hasUpdate && m.enabled) updates += 1;
       }
     }
-    return { installed, updates, disabled, shipped, all: this.mods.length };
+    return { installed, updates, disabled, shipped, all: this.mods.length, layouts: this.layouts.length };
   }
 
   onCheckAllUpdates(cx) {
@@ -590,6 +610,7 @@ export default class Modman extends View {
       { id: "updates", label: `Updates (${counts.updates})` },
       { id: "disabled", label: `Disabled (${counts.disabled})` },
       { id: "shipped", label: `Shipped (${counts.shipped})` },
+      { id: "layouts", label: `Layouts (${counts.layouts})` },
       { id: "all", label: `All (${counts.all})` },
     ];
     return h_flex()
@@ -623,9 +644,17 @@ export default class Modman extends View {
                 .on_click((_e, cx) => {
                   this.filterTab = tab.id;
                   this.actionMenuOpen = false;
-                  const visible = this.filteredMods();
-                  if (!visible.some((m) => m.name === this.selectedName)) {
-                    this.selectedName = visible[0]?.name ?? null;
+                  this.confirmDeleteLayout = null;
+                  if (tab.id === "layouts") {
+                    const visibleLayouts = this.filteredLayouts();
+                    if (!visibleLayouts.some((l) => l.name === this.selectedLayoutName)) {
+                      this.selectedLayoutName = visibleLayouts[0]?.name ?? null;
+                    }
+                  } else {
+                    const visible = this.filteredMods();
+                    if (!visible.some((m) => m.name === this.selectedName)) {
+                      this.selectedName = visible[0]?.name ?? null;
+                    }
                   }
                   cx.notify();
                 })
@@ -736,6 +765,307 @@ export default class Modman extends View {
             );
         })
       );
+  }
+
+  renderLayoutList(t, list) {
+    if (list.length === 0) {
+      return v_flex()
+        .id("mm-layout-list-empty")
+        .w(280)
+        .flex_none()
+        .border_r(1)
+        .border_color(t.border)
+        .p(16)
+        .items_center()
+        .justify_center()
+        .child(div().text_size(12).text_color(t.dim).child(this.searchQuery.trim() ? "No matching layouts." : "No layouts found."));
+    }
+
+    return v_flex()
+      .id("mm-layout-list")
+      .w(280)
+      .flex_none()
+      .min_h(0)
+      .border_r(1)
+      .border_color(t.border)
+      .p(8)
+      .gap(3)
+      .overflow_y_scrollbar()
+      .children(
+        list.map((lay) => {
+          const selected = lay.name === this.selectedLayoutName;
+          const mods = lay.mods ?? [];
+          return v_flex()
+            .id(`mm-lay-row-${lay.name}`)
+            .px(10)
+            .py(7)
+            .rounded(7)
+            .gap(3)
+            .cursor_pointer()
+            .bg(selected ? t.selected : t.popover)
+            .hover((s) => s.bg(selected ? t.selected : t.hover))
+            .on_click((_e, cx) => {
+              this.selectedLayoutName = lay.name;
+              this.confirmDeleteLayout = null;
+              cx.notify();
+            })
+            .child(
+              h_flex()
+                .items_center()
+                .justify_between()
+                .gap(6)
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w(0)
+                    .truncate()
+                    .text_size(12.5)
+                    .font_semibold()
+                    .text_color(t.foreground)
+                    .child(lay.name)
+                )
+                .child(
+                  h_flex()
+                    .gap(4)
+                    .flex_none()
+                    .when(mods.length > 0, (el) => el.child(this.badge(t, `${mods.length} mod${mods.length === 1 ? "" : "s"}`, t.accent)))
+                    .when(lay.shipped, (el) => el.child(this.badge(t, "Shipped", t.muted)))
+                )
+            )
+            .child(
+              div()
+                .text_size(11)
+                .text_color(t.dim)
+                .truncate()
+                .child(mods.length > 0 ? mods.join(", ") : lay.filePath)
+            );
+        })
+      );
+  }
+
+  onOpenLayoutFolder(cx, layout) {
+    cx.spawn(async (cx) => {
+      try {
+        await openFolderInOS(parentDir(layout.filePath));
+      } catch (err) {
+        this.statusMessage = { level: "error", text: String(err?.message ?? err) };
+        cx.notify();
+      }
+    });
+  }
+
+  onDeleteLayoutConfirmed(cx) {
+    const req = this.confirmDeleteLayout;
+    if (!req) return;
+    this.runTask(cx, `Deleting layout ${req.name}…`, async () => {
+      const res = await deleteLayout(req.name, this.state, {
+        deleteOrphanMods: req.deleteOrphans,
+        cleanKeys: req.cleanKeys,
+      });
+      this.confirmDeleteLayout = null;
+      this.selectedLayoutName = null;
+      await this.reload();
+      const parts = [`Deleted layout "${req.name}".`];
+      if (res.deletedMods.length > 0) parts.push(`Removed mod(s): ${res.deletedMods.join(", ")}`);
+      else if (res.keptMods.length > 0) parts.push(`Kept bundled mod(s): ${res.keptMods.join(", ")}`);
+      this.statusMessage = { level: "info", text: parts.join(" · ") };
+    });
+  }
+
+  renderLayoutDetail(t, layout) {
+    if (!layout) {
+      return v_flex()
+        .id("mm-layout-detail-empty")
+        .flex_1()
+        .min_h(0)
+        .items_center()
+        .justify_center()
+        .child(div().text_size(12.5).text_color(t.dim).child("Select a layout to inspect and manage."));
+    }
+
+    const mods = layout.mods ?? [];
+    const orphans = layout.orphanMods ?? [];
+    const deletePending = this.confirmDeleteLayout?.name === layout.name ? this.confirmDeleteLayout : null;
+
+    const headerControls = [];
+    if (!layout.shipped) {
+      headerControls.push(
+        this.btn(t, "mm-lay-act-delete", "Delete Layout", (_e, cx) => {
+          this.confirmDeleteLayout = {
+            name: layout.name,
+            deleteOrphans: orphans.length > 0,
+            cleanKeys: true,
+          };
+          cx.notify();
+        }, { danger: true, disabled: this.busy })
+      );
+    }
+
+    const cards = [];
+
+    if (deletePending) {
+      cards.push(
+        v_flex()
+          .p(12)
+          .gap(8)
+          .rounded(8)
+          .border_1()
+          .border_color(t.ansi1 ?? t.blocked)
+          .bg(t.surface ?? t.raised)
+          .child(
+            div()
+              .text_size(12.5)
+              .font_semibold()
+              .text_color(t.ansi1 ?? t.blocked)
+              .child(`Delete "${layout.name}"?`)
+          )
+          .child(
+            div()
+              .text_size(11.5)
+              .text_color(t.muted)
+              .child("This removes the layout file permanently.")
+          )
+          .when(orphans.length > 0, (el) =>
+            el.child(
+              this.checkbox(
+                t,
+                "mm-lay-del-orphans",
+                deletePending.deleteOrphans,
+                `Also remove ${orphans.length} mod(s) used only by this layout: ${orphans.join(", ")}`,
+                (_e, cx) => {
+                  this.confirmDeleteLayout = { ...deletePending, deleteOrphans: !deletePending.deleteOrphans };
+                  cx.notify();
+                }
+              )
+            )
+          )
+          .child(
+            this.checkbox(
+              t,
+              "mm-lay-del-keys",
+              deletePending.cleanKeys,
+              layout.keyCount > 0
+                ? `Also remove ${layout.keyCount} keybinding(s) referencing this layout`
+                : "Also clean up keybindings referencing this layout's blocks",
+              (_e, cx) => {
+                this.confirmDeleteLayout = { ...deletePending, cleanKeys: !deletePending.cleanKeys };
+                cx.notify();
+              }
+            )
+          )
+          .child(
+            h_flex()
+              .gap(8)
+              .justify_end()
+              .child(
+                this.btn(t, "mm-lay-del-cancel", "Cancel", (_e, cx) => {
+                  this.confirmDeleteLayout = null;
+                  cx.notify();
+                })
+              )
+              .child(
+                this.btn(t, "mm-lay-del-confirm", "Confirm Delete", (_e, cx) => this.onDeleteLayoutConfirmed(cx), {
+                  danger: true,
+                  disabled: this.busy,
+                })
+              )
+          )
+      );
+    }
+
+    if (layout.shipped) {
+      cards.push(
+        this.renderSectionCard(t, "Origin", [
+          div()
+            .text_size(11.5)
+            .text_color(t.muted)
+            .child("Shipped by Herdr — listed for reference; shipped layouts cannot be deleted."),
+        ])
+      );
+    }
+
+    cards.push(
+      this.renderSectionCard(t, "Details & References", [
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(div().flex_none().text_size(11).text_color(t.dim).child("Mods:"))
+          .children(
+            mods.map((mn) => {
+              const installed = this.mods.find((m) => m.name === mn);
+              return this.textLink(t, `mm-lay-mod-${mn}`, mn, (_e, cx) => {
+                if (!installed) return;
+                this.filterTab = installed.shipped || !installed.enabled ? "all" : "installed";
+                this.selectedName = mn;
+                this.confirmDeleteLayout = null;
+                cx.notify();
+              }, { dim: !installed, tooltip: installed ? `Open ${mn}` : `${mn} is not installed` });
+            })
+          ),
+        orphans.length > 0
+          ? div()
+              .text_size(11.5)
+              .text_color(t.ansi3 ?? t.done)
+              .child(`Used only by this layout: ${orphans.join(", ")}`)
+          : null,
+        div().text_size(11.5).text_color(t.muted).child(`Keybindings referencing this layout: ${layout.keyCount ?? 0}`),
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(div().flex_none().text_size(11).text_color(t.dim).child("Path:"))
+          .child(
+            this.textLink(t, "mm-lay-open-path", `${layout.filePath} ↗`, (_e, cx) => this.onOpenLayoutFolder(cx, layout), {
+              dim: true,
+              truncate: true,
+              tooltip: "Open layouts folder in file manager",
+            })
+          ),
+      ].filter(Boolean))
+    );
+
+    return v_flex()
+      .id("mm-layout-detail-scroll")
+      .flex_1()
+      .min_h(0)
+      .min_w(0)
+      .p(14)
+      .gap(12)
+      .overflow_y_scrollbar()
+      .child(
+        v_flex()
+          .gap(4)
+          .child(
+            h_flex()
+              .items_center()
+              .justify_between()
+              .gap(10)
+              .child(
+                h_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .gap(8)
+                  .items_center()
+                  .child(
+                    div()
+                      .min_w(0)
+                      .truncate()
+                      .text_size(17)
+                      .font_semibold()
+                      .text_color(t.foreground)
+                      .child(layout.name)
+                  )
+                  .when(layout.shipped, (el) => el.child(this.badge(t, "Shipped", t.muted)))
+              )
+              .child(h_flex().flex_none().gap(8).items_center().children(headerControls))
+          )
+          .child(
+            div()
+              .text_size(11.5)
+              .text_color(t.dim)
+              .child(layout.shipped ? "Built-in Herdr layout" : `${mods.length} mod reference(s) · ${(layout.blockIds ?? []).length} block(s)`)
+          )
+      )
+      .children(cards);
   }
 
   renderSectionCard(t, title, children, rightHeader = null) {
@@ -1718,6 +2048,8 @@ export default class Modman extends View {
     const counts = this.counts();
     const visible = this.filteredMods();
     const selected = this.mods.find((m) => m.name === this.selectedName) ?? visible[0] ?? null;
+    const visibleLayouts = this.filteredLayouts();
+    const selectedLayout = this.layouts.find((l) => l.name === this.selectedLayoutName) ?? visibleLayouts[0] ?? null;
 
     return v_flex()
       .id("modman-root")
@@ -1725,6 +2057,7 @@ export default class Modman extends View {
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
           if (this.actionMenuOpen) this.actionMenuOpen = false;
+          else if (this.confirmDeleteLayout) this.confirmDeleteLayout = null;
           else if (this.confirmDelete) this.confirmDelete = null;
           else if (this.pendingForceUpdate) this.pendingForceUpdate = null;
           else if (this.installMode) this.installMode = false;
@@ -1742,12 +2075,19 @@ export default class Modman extends View {
       .child(
         this.installMode
           ? this.renderInstallView(t)
-          : h_flex()
-              .flex_1()
-              .min_h(0)
-              .min_w(0)
-              .child(this.renderList(t, visible))
-              .child(this.renderDetail(t, selected, counts))
+          : this.filterTab === "layouts"
+            ? h_flex()
+                .flex_1()
+                .min_h(0)
+                .min_w(0)
+                .child(this.renderLayoutList(t, visibleLayouts))
+                .child(this.renderLayoutDetail(t, selectedLayout))
+            : h_flex()
+                .flex_1()
+                .min_h(0)
+                .min_w(0)
+                .child(this.renderList(t, visible))
+                .child(this.renderDetail(t, selected, counts))
       )
       .child(this.renderFooter(t));
   }

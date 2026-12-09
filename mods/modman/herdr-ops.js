@@ -154,6 +154,66 @@ function findNodeById(node, id) {
   return null;
 }
 
+// Collect every mod reference inside a layout tree: block mods (with their
+// block ids), floating blocks, pane/header mods and root fields. Entries with
+// id === null cannot be targeted by keybindings but still count as usage.
+export function collectLayoutRefs(layoutObj) {
+  const entries = []; // { mod, id | null }
+  if (!layoutObj || typeof layoutObj !== "object") return entries;
+
+  const pushRoot = (value) => {
+    if (typeof value === "string" && value.trim()) entries.push({ mod: value.trim(), id: null });
+  };
+  pushRoot(layoutObj.terminal_menu);
+  pushRoot(layoutObj.toast);
+  if (Array.isArray(layoutObj.link_handlers)) {
+    for (const handler of layoutObj.link_handlers) pushRoot(handler);
+  }
+
+  const visit = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (node.type === "block" && typeof node.content?.mod === "string") {
+      entries.push({ mod: node.content.mod, id: node.id ?? null });
+    }
+    const headerMod = node.header?.content?.mod ?? node.content?.pane?.header?.content?.mod;
+    if (typeof headerMod === "string" && headerMod.trim()) {
+      entries.push({ mod: headerMod.trim(), id: null });
+    }
+    if (Array.isArray(node.floating)) {
+      for (const fl of node.floating) {
+        if (typeof fl?.content?.mod === "string") {
+          entries.push({ mod: fl.content.mod, id: fl.id ?? null });
+        }
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) visit(child);
+    }
+  };
+  visit(layoutObj);
+  return entries;
+}
+
+// Like actionReferencesMod but against a pre-built token set (mod names +
+// block ids), used to count keybindings that touch a whole layout.
+function actionTouchesTokens(action, tokens) {
+  if (typeof action === "string") {
+    const m = action.match(/^(?:mod\.open:|layout\.(?:toggle|show|hide):)(.+)$/);
+    if (m) return tokens.has(m[1]);
+    const dot = action.indexOf(".");
+    return dot > 0 && tokens.has(action.slice(0, dot));
+  }
+  if (action && typeof action === "object") {
+    const cmd = String(action.command ?? "");
+    const args = action.args ?? {};
+    if ((cmd === "layout.toggle" || cmd === "layout.show" || cmd === "layout.hide") && tokens.has(args.id)) return true;
+    if (cmd === "mod.open" && typeof args.name === "string" && tokens.has(args.name)) return true;
+    const dot = cmd.indexOf(".");
+    return dot > 0 && tokens.has(cmd.slice(0, dot));
+  }
+  return false;
+}
+
 export function findModReferencesInLayout(layoutObj, modName) {
   const blockIds = [];
   const rootFields = [];
@@ -690,7 +750,37 @@ export async function scanAllMods(stateInput = null) {
     await saveState(state);
   }
 
-  return { mods, state };
+  // Enriched layout info for the Layouts tab: which mods each layout uses,
+  // which of those would be orphaned if this layout is deleted, and how many
+  // keybindings reference this layout's blocks/mods.
+  const layoutsOut = [];
+  for (const lay of layouts) {
+    const refs = collectLayoutRefs(lay.data);
+    const modNames = [...new Set(refs.map((r) => r.mod))];
+    const blockIds = [...new Set(refs.filter((r) => r.id).map((r) => r.id))];
+    const orphanMods = modNames.filter(
+      (mn) => !layouts.some((other) => other.name !== lay.name && collectLayoutRefs(other.data).some((r) => r.mod === mn)),
+    );
+    const tokens = new Set([...modNames, ...blockIds]);
+    let keyCount = 0;
+    for (const bindings of Object.values(keysData ?? {})) {
+      if (!bindings || typeof bindings !== "object" || Array.isArray(bindings)) continue;
+      for (const action of Object.values(bindings)) {
+        if (actionTouchesTokens(action, tokens)) keyCount += 1;
+      }
+    }
+    layoutsOut.push({
+      name: lay.name,
+      filePath: lay.filePath,
+      shipped: shippedLayouts.has(lay.name),
+      mods: modNames,
+      blockIds,
+      orphanMods,
+      keyCount,
+    });
+  }
+
+  return { mods, state, layouts: layoutsOut };
 }
 
 export function shouldAutoCheck(state, modList, cooldownMs = 3600000) {
@@ -1415,4 +1505,99 @@ export async function deleteMod(name, state, { cleanRefs = true, removeData = tr
   });
 
   return { unsafeLayouts, isSelf: false, preservedDisabledCount: 0 };
+}
+
+// Delete a user layout file. Mods bundled with the layout are handled via
+// orphan detection: a mod referenced ONLY by this layout (in no other layout)
+// can optionally be removed together with it. Keybindings pointing at this
+// layout's blocks are cleaned up; bindings of mods that survive in other
+// layouts are preserved. Shipped layouts are protected.
+export async function deleteLayout(name, state, { deleteOrphanMods = true, cleanKeys = true } = {}) {
+  const { shippedLayouts, shippedMods } = await readShippedRegistry();
+  if (shippedLayouts.has(name)) {
+    throw new Error(`"${name}" is a shipped Herdr layout and cannot be deleted.`);
+  }
+
+  const layouts = await readAllLayouts();
+  const target = layouts.find((l) => l.name === name);
+  if (!target) throw new Error(`Layout "${name}" not found.`);
+
+  // Map every mod reference in this layout, and which block ids belong to it.
+  const refs = collectLayoutRefs(target.data);
+  const modNamesInLayout = [...new Set(refs.map((r) => r.mod))];
+  const blockIdsByMod = {};
+  for (const r of refs) {
+    if (!r.id) continue;
+    (blockIdsByMod[r.mod] ??= []).push(r.id);
+  }
+
+  // Mods referenced only by this layout become orphans once it is gone.
+  const orphans = [];
+  const retained = [];
+  for (const modName of modNamesInLayout) {
+    if (shippedMods.has(modName)) continue; // never touch shipped mods
+    const usedElsewhere = layouts.some(
+      (l) => l.name !== name && collectLayoutRefs(l.data).some((r) => r.mod === modName),
+    );
+    if (usedElsewhere) retained.push(modName);
+    else orphans.push(modName);
+  }
+
+  // Clean keybindings first: orphan mods lose all their bindings; retained
+  // mods keep bindings that point at blocks in OTHER layouts (block-scoped
+  // extraction with an empty mod name only).
+  const keysPath = joinPath(appHome(), "keys.json");
+  let keysData = await readJsonFile(keysPath, {});
+  if (cleanKeys) {
+    let changed = false;
+    for (const modName of retained) {
+      const ids = blockIdsByMod[modName] ?? [];
+      if (!ids.length) continue;
+      const res = extractModKeys(keysData, "", ids);
+      if (res.changed) {
+        keysData = res.updatedKeys;
+        changed = true;
+      }
+    }
+    for (const modName of orphans) {
+      const res = extractModKeys(keysData, modName, blockIdsByMod[modName] ?? []);
+      if (res.changed) {
+        keysData = res.updatedKeys;
+        changed = true;
+      }
+    }
+    if (changed) await writeJsonFile(keysPath, keysData);
+  }
+
+  // Remove the layout file itself.
+  try {
+    await fs.unlink(target.filePath);
+  } catch (err) {
+    throw new Error(`Could not delete ${target.filePath}: ${err?.message ?? err}`);
+  }
+
+  // Optionally remove orphaned mods (dirs + state), mirroring deleteMod's cleanup.
+  const deletedMods = [];
+  if (deleteOrphanMods) {
+    for (const modName of orphans) {
+      await removeDirRecursive(joinPath(appHome(), "mods", modName)).catch(() => {});
+      await removeDirRecursive(joinPath(disabledRoot(), modName)).catch(() => {});
+      await removeDirRecursive(joinPath(backupsRoot(), modName)).catch(() => {});
+      if (state.mods?.[modName]) delete state.mods[modName];
+      if (state.disabled?.[modName]) delete state.disabled[modName];
+      deletedMods.push(modName);
+    }
+  }
+  await saveState(state);
+
+  const bodyParts = [];
+  if (deletedMods.length > 0) bodyParts.push(`Also removed mod(s): ${deletedMods.join(", ")}`);
+  else if (!deleteOrphanMods && orphans.length > 0) bodyParts.push(`${orphans.length} bundled mod(s) left in place`);
+  notify({
+    title: `Deleted layout ${name}`,
+    body: bodyParts.length > 0 ? bodyParts.join(" · ") : undefined,
+    level: "info",
+  });
+
+  return { deletedMods, keptMods: deleteOrphanMods ? [] : orphans };
 }
