@@ -1,5 +1,5 @@
 import * as fs from "fs/promises";
-import { appHome, exec, home, notify, readTextFile } from "herdr";
+import { appHome, exec, home, notify, readTextFile, shared } from "herdr";
 import {
   atomicSwapDir,
   backupsRoot,
@@ -14,6 +14,7 @@ import {
   hashDirectory,
   isSymlinkPath,
   joinPath,
+  layoutSourcesRoot,
   loadState,
   openFolderInOS,
   readJsonFile,
@@ -29,7 +30,10 @@ import {
   checkRemoteUpdate,
   cloneAndInspectRepo,
   detectGitSource,
+  fetchRepoFileContent,
   fetchSubpathLatestSha,
+  inspectLayoutRepo,
+  isGitAvailable,
   parseSourceInput,
   resolveSourceInput,
 } from "./sources.js";
@@ -47,6 +51,17 @@ When installing or updating a third-party mod from GitHub or \`herdr.dev/mods\` 
   "repo": "<owner>/<repo>",
   "branch": "<branch-name-or-null>",
   "subpath": "<subpath-inside-repo-or-null>",
+  "sha": "<40-char-commit-sha-if-known>"
+}
+\`\`\`
+
+When installing or updating a Herdr layout from GitHub into \`layouts/<name>.json\`, also write \`data/modman/layout-sources/<name>.json\` so Modman automatically tracks it for updates:
+
+\`\`\`json
+{
+  "repo": "<owner>/<repo>",
+  "branch": "<branch-name-or-null>",
+  "subpath": "<repo-relative-path-to-the-layout-json>",
   "sha": "<40-char-commit-sha-if-known>"
 }
 \`\`\`
@@ -140,6 +155,22 @@ export async function setAgentSync(enabled) {
 
 function cloneJson(obj) {
   return JSON.parse(JSON.stringify(obj));
+}
+
+// The layout currently shown in the app, per herdr.d.ts: "Its name is
+// shared(\"layout\")". Returns null outside the app context or when unset.
+export function currentSharedLayoutName() {
+  try {
+    const val = shared("layout");
+    if (typeof val === "string" && val.trim()) return val.trim();
+    if (val && typeof val === "object") {
+      const n = val.name ?? val.layout;
+      if (typeof n === "string" && n.trim()) return n.trim();
+    }
+  } catch {
+    // shared() is unavailable outside the running app — treat as unknown.
+  }
+  return null;
 }
 
 function findNodeById(node, id) {
@@ -607,6 +638,10 @@ export async function scanAllMods(stateInput = null) {
     uniqueEntries.push(item);
   }
 
+  // Current-layout membership is computed once up front so every mod entry can
+  // carry an inActiveLayout flag — the UI's Enabled/Disabled status.
+  const activeLayoutName = currentSharedLayoutName();
+
   const mods = [];
   let stateDirty = false;
   for (const entry of uniqueEntries) {
@@ -679,6 +714,8 @@ export async function scanAllMods(stateInput = null) {
         allBlockIds.push(...refs.blockIds);
       }
     }
+    const inActiveLayout = Boolean(activeLayoutName) && layoutRefs.some((r) => r.layout === activeLayoutName);
+
     if (!entry.enabled && disabledInfo?.layoutRemovals) {
       for (const lr of disabledInfo.layoutRemovals) {
         for (const r of lr.removals ?? []) {
@@ -714,6 +751,7 @@ export async function scanAllMods(stateInput = null) {
     mods.push({
       name: entry.name,
       enabled: entry.enabled,
+      inActiveLayout,
       shipped,
       isSelf,
       isSymlink: effectiveSymlink,
@@ -740,6 +778,7 @@ export async function scanAllMods(stateInput = null) {
 
   mods.sort((a, b) => {
     if (a.shipped !== b.shipped) return a.shipped ? 1 : -1;
+    if (a.inActiveLayout !== b.inActiveLayout) return a.inActiveLayout ? -1 : 1;
     if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
     if (a.hasUpdate !== b.hasUpdate) return a.hasUpdate ? -1 : 1;
     if (a.needsSync !== b.needsSync) return a.needsSync ? -1 : 1;
@@ -752,8 +791,11 @@ export async function scanAllMods(stateInput = null) {
 
   // Enriched layout info for the Layouts tab: which mods each layout uses,
   // which of those would be orphaned if this layout is deleted, and how many
-  // keybindings reference this layout's blocks/mods.
+  // keybindings reference this layout's blocks/mods. Also tracks git sources
+  // (state.layouts) and adopts install-time sidecar markers.
   const layoutsOut = [];
+  if (!state.layouts || typeof state.layouts !== "object") state.layouts = {};
+  let layoutStateDirty = false;
   for (const lay of layouts) {
     const refs = collectLayoutRefs(lay.data);
     const modNames = [...new Set(refs.map((r) => r.mod))];
@@ -769,24 +811,50 @@ export async function scanAllMods(stateInput = null) {
         if (actionTouchesTokens(action, tokens)) keyCount += 1;
       }
     }
+
+    let lmeta = state.layouts[lay.name] ?? null;
+    if (!shippedLayouts.has(lay.name) && (!lmeta || !lmeta.source)) {
+      const markerJson = await readJsonFile(joinPath(layoutSourcesRoot(), `${lay.name}.json`), null);
+      const adopted = parseModmanMarker(markerJson);
+      if (adopted) {
+        lmeta = {
+          source: adopted.source,
+          installedSha: adopted.installedSha,
+          remoteSha: adopted.installedSha,
+          remoteCommits: [],
+          lastCheckedAt: null,
+          lastError: null,
+          adoptedFrom: "layout-sources",
+        };
+        state.layouts[lay.name] = lmeta;
+        layoutStateDirty = true;
+      }
+    }
+
     layoutsOut.push({
       name: lay.name,
       filePath: lay.filePath,
       shipped: shippedLayouts.has(lay.name),
+      isActive: lay.name === activeLayoutName,
       mods: modNames,
       blockIds,
       orphanMods,
       keyCount,
+      meta: lmeta && lmeta.source ? lmeta : null,
+      hasUpdate: Boolean(lmeta?.source && lmeta.installedSha && lmeta.remoteSha && lmeta.remoteSha !== lmeta.installedSha),
+      needsSync: Boolean(lmeta?.source && !lmeta.installedSha),
     });
   }
+  if (layoutStateDirty) await saveState(state);
 
-  return { mods, state, layouts: layoutsOut };
+  return { mods, state, layouts: layoutsOut, activeLayoutName };
 }
 
-export function shouldAutoCheck(state, modList, cooldownMs = 3600000) {
+export function shouldAutoCheck(state, modList, cooldownMs = 3600000, layoutList = null) {
   if (state?.settings?.autoCheck === false) return false;
-  const hasTracked = Array.isArray(modList) && modList.some((m) => !m.shipped && m.meta?.source);
-  if (!hasTracked) return false;
+  const hasTrackedMods = Array.isArray(modList) && modList.some((m) => !m.shipped && m.meta?.source);
+  const hasTrackedLayouts = Array.isArray(layoutList) && layoutList.some((l) => !l.shipped && l.meta?.source);
+  if (!hasTrackedMods && !hasTrackedLayouts) return false;
   const last = state?.settings?.lastAutoCheckAt;
   if (typeof last !== "number" || !Number.isFinite(last)) return true;
   return Date.now() - last >= cooldownMs;
@@ -1138,7 +1206,9 @@ export async function updateMod(name, state, { force = false } = {}) {
         await atomicSwapDir(stageDir, modDir);
       } catch (err) {
         state.mods[name] = meta;
-        await saveState(state).catch(() => {});
+        await saveState(state).catch((e) =>
+          notify({ title: "Modman", body: `Failed to persist rollback state for ${name}: ${e?.message ?? e}`, level: "error" })
+        );
         await removeDirRecursive(stageDir).catch(() => {});
         throw err;
       }
@@ -1259,7 +1329,9 @@ export async function rollbackMod(name, state) {
       await atomicSwapDir(stageDir, modDir);
     } catch (err) {
       state.mods[name] = meta;
-      await saveState(state).catch(() => {});
+      await saveState(state).catch((e) =>
+        notify({ title: "Modman", body: `Failed to persist rollback state for ${name}: ${e?.message ?? e}`, level: "error" })
+      );
       await removeDirRecursive(stageDir).catch(() => {});
       throw err;
     }
@@ -1426,6 +1498,218 @@ export async function enableMod(name, state) {
   return { health, keyConflicts };
 }
 
+// --- Current-layout membership (Enable/Disable toggle semantics) ------------
+// "Enabled" now means "referenced by the current layout". These helpers add or
+// remove a mod's references in the active layout only; files stay installed.
+
+function collectAllBlockIds(node, out = new Set()) {
+  if (!node || typeof node !== "object") return out;
+  if (typeof node.id === "string" && node.id) out.add(node.id);
+  if (Array.isArray(node.floating)) {
+    for (const fl of node.floating) if (fl && typeof fl.id === "string" && fl.id) out.add(fl.id);
+  }
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) collectAllBlockIds(child, out);
+  }
+  return out;
+}
+
+function sanitizeBlockBase(name) {
+  return String(name).replace(/[^a-zA-Z0-9_-]/g, "-").toLowerCase();
+}
+
+function generateUniqueBlockId(layoutObj, modName) {
+  const ids = collectAllBlockIds(layoutObj);
+  let candidate = `${sanitizeBlockBase(modName)}-block`;
+  let n = 1;
+  while (ids.has(candidate)) {
+    n += 1;
+    candidate = `${sanitizeBlockBase(modName)}-block-${n}`;
+  }
+  return candidate;
+}
+
+// Prefer the bare mod name (or a palette-declared id) so layout.toggle /
+// keybindings that target "#<mod>" keep working after placement.
+function uniqueBlockIdFrom(layoutObj, preferred) {
+  const ids = collectAllBlockIds(layoutObj);
+  const base = sanitizeBlockBase(preferred);
+  if (!ids.has(base)) return base;
+  let n = 1;
+  while (ids.has(`${base}-${n + 1}`)) n += 1;
+  return `${base}-${n + 1}`;
+}
+
+// Find how other layouts already host this mod: every block whose content.mod
+// matches, together with its parent container id. Root-level blocks are skipped
+// on purpose — appending to the layout root is exactly what we want to avoid.
+function findModBlockTemplates(layouts, modName, excludeLayoutName, shippedLayouts) {
+  const out = [];
+  const personal = layouts.filter((l) => l.name !== excludeLayoutName && !shippedLayouts?.has(l.name));
+  const shipped = layouts.filter((l) => l.name !== excludeLayoutName && shippedLayouts?.has(l.name));
+  for (const lay of [...personal, ...shipped]) {
+    const visit = (node) => {
+      if (!node || typeof node !== "object" || !Array.isArray(node.children)) return;
+      const parentId = typeof node.id === "string" && node.id ? node.id : null;
+      for (const child of node.children) {
+        if (!child || typeof child !== "object") continue;
+        if (parentId && parentId !== "root" && child.type === "block" && child.content?.mod === modName) {
+          out.push({ layout: lay.name, parentId, node: child });
+        }
+        visit(child);
+      }
+    };
+    visit(lay.data);
+  }
+  return out;
+}
+
+// Block id declared by the mod's own palette (layout.toggle/show/hide args.id),
+// so a freshly placed block matches what its command-palette entry expects.
+async function readPaletteBlockId(modDir) {
+  const meta = await readJsonFile(joinPath(modDir, "mod.json"), null);
+  const palette = Array.isArray(meta?.palette) ? meta.palette : [];
+  for (const entry of palette) {
+    if (!entry || typeof entry !== "object") continue;
+    const cmd = entry.command;
+    if ((cmd === "layout.toggle" || cmd === "layout.show" || cmd === "layout.hide") && typeof entry.args?.id === "string" && entry.args.id.trim()) {
+      return entry.args.id.trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * @param {object} layoutObj Layout JSON to clone and modify.
+ * @param {string} modName Mod whose block should be attached.
+ * @param {{ templates?: Array<{ node?: object, parentId?: string }>, paletteId?: string | null }} [options] Placement hints from findModBlockTemplates / readPaletteBlockId.
+ */
+export function attachModToLayout(layoutObj, modName, options = {}) {
+  if (!layoutObj || typeof layoutObj !== "object") {
+    return { changed: false, updatedLayout: layoutObj, reason: "invalid-layout" };
+  }
+  const refs = collectLayoutRefs(layoutObj);
+  if (refs.some((r) => r.mod === modName)) {
+    return { changed: false, updatedLayout: layoutObj, reason: "already-present" };
+  }
+
+  const clone = cloneJson(layoutObj);
+
+  // 1) Reuse the placement another layout already uses for this mod (e.g. a
+  //    sidebar list or the panel stack), keeping block id and sizing intact so
+  //    palette toggles and tab-bar buttons keep working after the add.
+  const usableTemplates = (options.templates ?? []).filter(
+    (tpl) => tpl?.node && typeof tpl.parentId === "string" && tpl.parentId,
+  );
+  for (const tpl of usableTemplates) {
+    const parent = findNodeById(clone, tpl.parentId);
+    if (!parent || !Array.isArray(parent.children)) continue;
+    const node = cloneJson(tpl.node);
+    node.type = "block";
+    node.content = { ...(node.content ?? {}), mod: modName };
+    const preferred = typeof node.id === "string" && node.id ? node.id : modName;
+    if (typeof node.id !== "string" || !node.id || collectAllBlockIds(clone).has(node.id)) {
+      node.id = uniqueBlockIdFrom(clone, preferred);
+    }
+    parent.children.push(node);
+    return { changed: true, updatedLayout: clone, blockId: node.id, parentId: tpl.parentId, placement: "template" };
+  }
+
+  // The mod is hosted by other layouts but none of those containers exist in the
+  // active layout (e.g. switching to a layout without a sidebar) — refuse with a
+  // clear reason instead of dumping the block at the layout root where it cannot
+  // be toggled or rendered properly.
+  if (usableTemplates.length > 0) {
+    const expected = [...new Set(usableTemplates.map((tpl) => tpl.parentId))];
+    return { changed: false, updatedLayout: clone, reason: "container-missing", expectedParents: expected };
+  }
+
+  // 2) No template anywhere: drop into a known container of the active layout.
+  const hint = typeof options.paletteId === "string" && options.paletteId ? options.paletteId : null;
+  for (const containerId of ["sidebar-lists", "panel-body"]) {
+    const parent = findNodeById(clone, containerId);
+    if (!parent || !Array.isArray(parent.children)) continue;
+    const blockId = hint && !collectAllBlockIds(clone).has(hint) ? hint : uniqueBlockIdFrom(clone, modName);
+    parent.children.push({ type: "block", content: { mod: modName }, id: blockId });
+    return { changed: true, updatedLayout: clone, blockId, parentId: containerId, placement: "container" };
+  }
+
+  // 3) Last resort: append at the layout root (legacy behavior).
+  if (!Array.isArray(clone.children)) {
+    return { changed: false, updatedLayout: clone, reason: "no-children" };
+  }
+  const blockId = generateUniqueBlockId(clone, modName);
+  clone.children.push({ type: "block", content: { mod: modName }, id: blockId });
+  return { changed: true, updatedLayout: clone, blockId, parentId: null, placement: "root" };
+}
+
+async function readActiveEditableLayout(shippedLayouts) {
+  const name = currentSharedLayoutName();
+  if (!name) throw new Error("No active layout could be determined. Open Herdr and try again.");
+  if (shippedLayouts.has(name)) {
+    throw new Error(`The current layout "${name}" is a shipped layout — switch to a personal layout first.`);
+  }
+  const layouts = await readAllLayouts();
+  const lay = layouts.find((l) => l.name === name);
+  if (!lay) throw new Error(`Active layout "${name}" was not found in the layouts directory.`);
+  return { name, filePath: lay.filePath, data: lay.data };
+}
+
+export async function addModToCurrentLayout(name) {
+  const { shippedMods, shippedLayouts } = await readShippedRegistry();
+  if (shippedMods.has(name)) throw new Error(`"${name}" is a shipped Herdr mod.`);
+
+  const modDir = joinPath(appHome(), "mods", name);
+  const exists = await fs.exists(modDir).catch(() => false);
+  const linked = await isSymlinkPath(modDir);
+  if (!exists && !linked) {
+    throw new Error(`Mod "${name}" is not installed. Enable it first to restore its files.`);
+  }
+
+  const lay = await readActiveEditableLayout(shippedLayouts);
+  // Placement hints: how other layouts already host this mod, plus the block id
+  // declared in the mod's own palette — so toggles and keybindings keep working.
+  const allLayouts = await readAllLayouts();
+  const templates = findModBlockTemplates(allLayouts, name, lay.name, shippedLayouts);
+  const paletteId = await readPaletteBlockId(modDir);
+  const res = attachModToLayout(lay.data, name, { templates, paletteId });
+  if (res.reason === "already-present") return { changed: false, layout: lay.name };
+  if (res.reason === "container-missing") {
+    throw new Error(
+      `"${name}" is hosted in ${res.expectedParents.join(" / ")} — layout "${lay.name}" has no such container, so it cannot be enabled here. Switch to a layout that has one first.`,
+    );
+  }
+  if (!res.changed) {
+    throw new Error(`Cannot add "${name}" to layout "${lay.name}": the layout has no placeable container.`);
+  }
+  await writeJsonFile(lay.filePath, res.updatedLayout);
+  notify({
+    title: `Added ${name} to ${lay.name}`,
+    body: res.parentId ? `Placed as #${res.blockId} inside ${res.parentId}.` : "New block appended at the root — rearrange it in Herdr if needed.",
+    level: "success",
+  });
+  return { changed: true, layout: lay.name, blockId: res.blockId, parentId: res.parentId };
+}
+
+export async function removeModFromCurrentLayout(name) {
+  const { shippedMods, shippedLayouts } = await readShippedRegistry();
+  if (shippedMods.has(name)) throw new Error(`"${name}" is a shipped Herdr mod and cannot be removed.`);
+
+  const lay = await readActiveEditableLayout(shippedLayouts);
+  const detached = detachModFromLayout(lay.data, name);
+  if (detached.unsafeReason) {
+    throw new Error(`Cannot remove "${name}" from layout "${lay.name}": ${detached.unsafeReason}`);
+  }
+  if (!detached.changed) return { changed: false, layout: lay.name };
+  await writeJsonFile(lay.filePath, detached.updatedLayout);
+  notify({
+    title: `Removed ${name} from ${lay.name}`,
+    body: "The mod files stay installed — enable it again any time.",
+    level: "info",
+  });
+  return { changed: true, layout: lay.name };
+}
+
 export async function deleteMod(name, state, { cleanRefs = true, removeData = true } = {}) {
   const { shippedMods, shippedLayouts } = await readShippedRegistry();
   if (shippedMods.has(name)) {
@@ -1518,6 +1802,12 @@ export async function deleteLayout(name, state, { deleteOrphanMods = true, clean
     throw new Error(`"${name}" is a shipped Herdr layout and cannot be deleted.`);
   }
 
+  // The layout currently shown in the app must not be deleted from under it.
+  const activeName = currentSharedLayoutName();
+  if (activeName && activeName === name) {
+    throw new Error(`"${name}" is the layout currently shown. Switch to another layout before deleting it.`);
+  }
+
   const layouts = await readAllLayouts();
   const target = layouts.find((l) => l.name === name);
   if (!target) throw new Error(`Layout "${name}" not found.`);
@@ -1588,6 +1878,10 @@ export async function deleteLayout(name, state, { deleteOrphanMods = true, clean
       deletedMods.push(modName);
     }
   }
+  // Drop git tracking metadata for the deleted layout (state entry + sidecar marker).
+  if (state.layouts?.[name]) delete state.layouts[name];
+  await fs.unlink(joinPath(layoutSourcesRoot(), `${name}.json`)).catch(() => {});
+
   await saveState(state);
 
   const bodyParts = [];
@@ -1600,4 +1894,290 @@ export async function deleteLayout(name, state, { deleteOrphanMods = true, clean
   });
 
   return { deletedMods, keptMods: deleteOrphanMods ? [] : orphans };
+}
+
+// ── Layout git source tracking (mirrors the mod link/adopt/update flow) ──
+
+export async function linkLayoutSource(name, rawInput, state) {
+  const { shippedLayouts } = await readShippedRegistry();
+  if (shippedLayouts.has(name)) {
+    throw new Error(`"${name}" is a shipped Herdr layout and cannot be linked.`);
+  }
+  let source = await resolveSourceInput(rawInput);
+  // Layouts are single JSON files; without an explicit subpath assume the
+  // conventional layouts/<name>.json location inside the repository.
+  if (!source.subpath) {
+    source = { ...source, subpath: `layouts/${name}.json` };
+  }
+  const filePath = joinPath(appHome(), "layouts", `${name}.json`);
+  if (!(await fs.exists(filePath).catch(() => false))) {
+    throw new Error(`Layout "${name}" file not found.`);
+  }
+
+  let remoteSha = null;
+  let alreadyUpToDate = false;
+  try {
+    const remote = await checkRemoteUpdate(source, null);
+    remoteSha = remote.remoteSha ?? null;
+    // Mirror linkModSource: when the local file already matches upstream,
+    // linking completes without requiring a sync download.
+    if (remoteSha) {
+      try {
+        const [localText, remoteText] = await Promise.all([
+          readTextFile(filePath),
+          fetchRepoFileContent(source),
+        ]);
+        alreadyUpToDate = localText === remoteText;
+      } catch {
+        // Best-effort comparison; fall back to requiring a sync.
+      }
+    }
+  } catch {
+    // Allow linking offline; the remote check can run later.
+  }
+
+  if (!state.layouts || typeof state.layouts !== "object") state.layouts = {};
+  state.layouts[name] = {
+    ...(state.layouts[name] ?? {}),
+    source,
+    installedSha: alreadyUpToDate ? remoteSha : null,
+    remoteSha,
+    remoteCommits: [],
+    lastCheckedAt: Date.now(),
+    lastError: null,
+  };
+  await saveState(state);
+  return { meta: state.layouts[name], needsSync: !alreadyUpToDate };
+}
+
+export async function syncLayoutSource(name, state) {
+  const { shippedLayouts } = await readShippedRegistry();
+  if (shippedLayouts.has(name)) {
+    throw new Error(`"${name}" is a shipped Herdr layout and cannot be synced.`);
+  }
+  const meta = state.layouts?.[name];
+  if (!meta?.source) {
+    throw new Error(`No source repository linked for "${name}".`);
+  }
+  // Same default as linkLayoutSource: layouts live at layouts/<name>.json.
+  const source = meta.source.subpath ? meta.source : { ...meta.source, subpath: `layouts/${name}.json` };
+
+  const filePath = joinPath(appHome(), "layouts", `${name}.json`);
+  if (!(await fs.exists(filePath).catch(() => false))) {
+    throw new Error(`Layout file not found: ${filePath}`);
+  }
+
+  // Download the layout JSON from upstream (REST contents API first, then a
+  // shallow clone as fallback for rate limits or private repos with git creds).
+  let content = null;
+  try {
+    content = await fetchRepoFileContent(source);
+  } catch (err) {
+    if (!(await isGitAvailable().catch(() => false))) throw err;
+    const cloneDir = joinPath(tmpRoot(), `layout-${name}-${Date.now()}`);
+    try {
+      const args = ["clone", "--depth", "1"];
+      if (source.branch) args.push("--branch", source.branch);
+      args.push(source.repoUrl, cloneDir);
+      const r = await exec("git", args, { timeout: 60000 });
+      if (r.code !== 0) {
+        throw new Error((r.stderr || r.stdout || `git clone failed (${r.code})`).trim());
+      }
+      content = await readTextFile(joinPath(cloneDir, source.subpath));
+    } finally {
+      await removeDirRecursive(cloneDir).catch(() => {});
+    }
+  }
+  if (typeof content !== "string" || !content.trim()) {
+    throw new Error(`Could not download ${source.subpath} from ${source.owner}/${source.repo}.`);
+  }
+
+  // Validate before touching the live file.
+  let parsed;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    throw new Error("Downloaded layout file is not valid JSON — aborting without changes.");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Downloaded content does not look like a layout — aborting without changes.");
+  }
+
+  // Back up the current file, then replace it.
+  const oldText = await readTextFile(filePath).catch(() => null);
+  if (oldText != null) {
+    let oldParsed = null;
+    try {
+      oldParsed = JSON.parse(oldText);
+    } catch {
+      oldParsed = null;
+    }
+    const backupPath = joinPath(
+      backupsRoot(),
+      "layouts",
+      `${name}${oldParsed !== null ? "" : "-corrupt"}-${Date.now()}.json`
+    );
+    try {
+      if (oldParsed !== null) await writeJsonFile(backupPath, oldParsed);
+      else await fs.writeFile(backupPath, oldText);
+    } catch (err) {
+      throw new Error(`Could not back up the current layout before syncing — aborting without changes (${err instanceof Error ? err.message : String(err)}).`);
+    }
+  }
+  await fs.writeFile(filePath, content.endsWith("\n") ? content : `${content}\n`);
+
+  const freshSha = await fetchSubpathLatestSha(source).catch(() => null);
+  if (!state.layouts || typeof state.layouts !== "object") state.layouts = {};
+  state.layouts[name] = {
+    ...meta,
+    installedSha: freshSha ?? meta.remoteSha ?? null,
+    remoteSha: freshSha ?? meta.remoteSha ?? null,
+    remoteCommits: [],
+    lastCheckedAt: Date.now(),
+    lastSyncedAt: Date.now(),
+    lastError: null,
+  };
+  await saveState(state);
+
+  notify({
+    title: `Synced layout ${name}`,
+    body: state.layouts[name].installedSha ? `Commit ${state.layouts[name].installedSha.slice(0, 7)}` : undefined,
+    level: "success",
+  });
+  return { sha: state.layouts[name].installedSha };
+}
+
+export async function unlinkLayoutSource(name, state) {
+  if (state.layouts?.[name]) {
+    delete state.layouts[name];
+    await saveState(state);
+  }
+  // Remove the install-time marker so it is not re-adopted on the next scan.
+  await fs.unlink(joinPath(layoutSourcesRoot(), `${name}.json`)).catch(() => {});
+}
+
+export async function checkUpdatesForLayouts(layoutList, state, onProgress = null) {
+  const targets = (layoutList ?? []).filter((l) => !l.shipped && l.meta?.source);
+  const results = { checked: 0, updatesFound: 0, errors: [] };
+  if (!state.layouts || typeof state.layouts !== "object") state.layouts = {};
+
+  for (let i = 0; i < targets.length; i += 1) {
+    const lay = targets[i];
+    if (onProgress) onProgress(lay.name, i + 1, targets.length);
+    try {
+      const res = await checkRemoteUpdate(lay.meta.source, lay.meta.installedSha ?? null);
+      state.layouts[lay.name] = {
+        ...state.layouts[lay.name],
+        remoteSha: res.remoteSha,
+        remoteCommits: res.commits ?? [],
+        lastCheckedAt: Date.now(),
+        lastError: null,
+      };
+      results.checked += 1;
+      if (res.hasUpdate) results.updatesFound += 1;
+    } catch (err) {
+      const msg = String(err?.message ?? err);
+      state.layouts[lay.name] = {
+        ...state.layouts[lay.name],
+        lastCheckedAt: Date.now(),
+        lastError: msg,
+      };
+      results.errors.push({ name: lay.name, error: msg });
+    }
+  }
+
+  if (results.checked > 0 || results.errors.length > 0) await saveState(state);
+  return results;
+}
+
+export async function installLayoutFromSource(rawInput, state, { chosenSubpath = null } = {}) {
+  const source = await resolveSourceInput(rawInput);
+  const inspection = await inspectLayoutRepo(source);
+
+  try {
+    if (inspection.candidates.length === 0) {
+      throw new Error(
+        "No layout JSON files were found in that repository. Layouts are expected under a layouts/ directory, or pass an explicit path to a .json file.",
+      );
+    }
+
+    let chosen = null;
+    if (chosenSubpath !== null && chosenSubpath !== undefined) {
+      chosen = inspection.candidates.find((c) => c.subpath === chosenSubpath);
+      if (!chosen) throw new Error(`Candidate subpath "${chosenSubpath}" was not found.`);
+    } else if (inspection.candidates.length > 1) {
+      return {
+        needsChoice: true,
+        source,
+        candidates: inspection.candidates.map((c) => ({ name: c.name, subpath: c.subpath })),
+      };
+    } else {
+      chosen = inspection.candidates[0];
+    }
+
+    const name = chosen.name.replace(/[^a-zA-Z0-9_-]/g, "-");
+    if (!name || name === "." || name === "..") {
+      throw new Error(`Invalid layout name "${chosen.name}".`);
+    }
+
+    const { shippedLayouts } = await readShippedRegistry();
+    if (shippedLayouts.has(name)) {
+      throw new Error(`"${name}" is a shipped Herdr layout and cannot be overwritten.`);
+    }
+
+    const destPath = joinPath(appHome(), "layouts", `${name}.json`);
+    if (await fs.exists(destPath).catch(() => false)) {
+      throw new Error(
+        `Layout "${name}" already exists. Use Sync Latest in the Layouts tab to update it from upstream.`,
+      );
+    }
+
+    const content = await readTextFile(chosen.absPath);
+    let parsed = null;
+    try {
+      parsed = JSON.parse(content);
+    } catch {
+      throw new Error(`The layout file in the repository is not valid JSON — nothing was installed.`);
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Repository file does not look like a layout (expected a JSON object).");
+    }
+
+    await fs.mkdir(joinPath(appHome(), "layouts"), { recursive: true });
+    await fs.writeFile(destPath, content.endsWith("\n") ? content : `${content}\n`);
+
+    // Record the git source right away — same shape scanAllMods adopts from sidecars.
+    const branch = inspection.branch || source.branch;
+    const subpath = chosen.subpath;
+    const effectiveSha = await resolveEffectiveSha(source, branch, subpath, inspection.commitSha);
+
+    if (!state.layouts || typeof state.layouts !== "object") state.layouts = {};
+    state.layouts[name] = {
+      source: { ...source, branch, subpath },
+      installedSha: effectiveSha,
+      remoteSha: effectiveSha,
+      remoteCommits: [],
+      lastCheckedAt: Date.now(),
+      lastError: null,
+    };
+    await saveState(state);
+
+    // Sidecar marker so agents and other tools can see where the layout came from.
+    await writeJsonFile(joinPath(layoutSourcesRoot(), `${name}.json`), {
+      repo: `${source.owner}/${source.repo}`,
+      branch: branch ?? null,
+      subpath,
+      sha: effectiveSha,
+    }).catch(() => {});
+
+    notify({
+      title: `Installed layout ${name}`,
+      body: `${source.owner}/${source.repo} · ${subpath}`,
+      level: "success",
+    });
+
+    return { needsChoice: false, name, viaApi: inspection.viaApi };
+  } finally {
+    await removeDirRecursive(inspection.cloneDir).catch(() => {});
+  }
 }

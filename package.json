@@ -1,0 +1,9 @@
+{
+  "name": "herdr-modman-dev",
+  "private": true,
+  "type": "module",
+  "description": "Development tooling for the Herdr mod manager (modman). The shipped mod lives in mods/modman/.",
+  "scripts": {
+    "test": "node --test tests/"
+  }
+}

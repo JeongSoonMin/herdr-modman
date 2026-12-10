@@ -35,7 +35,7 @@ function validateOwnerRepo(owner, repo, rawInput) {
 export function parseSourceInput(raw) {
   const rawInput = String(raw ?? "").trim();
   if (!rawInput) {
-    throw new Error("Please enter a GitHub repo, GitHub URL, or herdr.dev/mods URL.");
+    throw new Error("Please enter a GitHub repo (owner/repo), GitHub URL, or herdr.dev URL.");
   }
 
   // git@github.com:owner/repo.git
@@ -55,24 +55,33 @@ export function parseSourceInput(raw) {
     };
   }
 
-  // Shorthand: owner/repo (no protocol, no domain)
+  // Shorthand: owner/repo[/tree/branch[/subpath]] (no protocol, no domain)
   if (!rawInput.includes("://") && !rawInput.startsWith("github.com/") && !rawInput.startsWith("herdr.dev/")) {
     const parts = rawInput.replace(/^\/+|\/+$/g, "").split("/");
-    if (parts.length === 2) {
+    if (parts.length >= 2) {
       const owner = parts[0];
       const repo = cleanRepoName(parts[1]);
       validateOwnerRepo(owner, repo, rawInput);
+      let branch = null;
+      let subpath = null;
+      if (parts[2] === "tree" && parts.length >= 4) {
+        branch = parts[3];
+        subpath = parts.length > 4 ? parts.slice(4).join("/") : null;
+      } else if (parts.length > 2) {
+        throw new Error(`Unsupported shorthand path: "${rawInput}". Use owner/repo or owner/repo/tree/<branch>[/<subpath>].`);
+      }
+      validateSubpath(subpath, rawInput);
       return {
         repoUrl: `https://github.com/${owner}/${repo}.git`,
         webUrl: `https://github.com/${owner}/${repo}`,
         owner,
         repo,
-        branch: null,
-        subpath: null,
+        branch,
+        subpath,
         rawInput,
       };
     }
-    throw new Error(`Invalid source format: "${rawInput}". Use owner/repo, github.com/..., or herdr.dev/mods/...`);
+    throw new Error(`Invalid source format: "${rawInput}". Use owner/repo, github.com/..., or a herdr.dev URL.`);
   }
 
   const normalized = rawInput.includes("://") ? rawInput : `https://${rawInput}`;
@@ -87,8 +96,10 @@ export function parseSourceInput(raw) {
   const segments = url.pathname.replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
 
   if (host === "herdr.dev" || host === "www.herdr.dev") {
-    if (segments[0] !== "mods" || segments.length < 3) {
-      throw new Error(`Invalid herdr.dev/mods URL: "${rawInput}"`);
+    if ((segments[0] !== "mods" && segments[0] !== "layouts") || segments.length < 3) {
+      throw new Error(
+        `Invalid herdr.dev URL: "${rawInput}". Use herdr.dev/mods/<owner>/<repo> or herdr.dev/layouts/<owner>/<repo>.`
+      );
     }
     const owner = segments[1];
     const repo = cleanRepoName(segments[2]);
@@ -101,6 +112,7 @@ export function parseSourceInput(raw) {
     } else if (segments.length > 3) {
       subpath = segments.slice(3).join("/");
     }
+    validateSubpath(subpath, rawInput);
     return {
       repoUrl: `https://github.com/${owner}/${repo}.git`,
       webUrl: `https://github.com/${owner}/${repo}`,
@@ -127,6 +139,7 @@ export function parseSourceInput(raw) {
     } else if (segments.length > 2) {
       throw new Error(`Unsupported GitHub path: "${rawInput}". Use repo root or /tree/<branch>[/<subpath>].`);
     }
+    validateSubpath(subpath, rawInput);
     return {
       repoUrl: `https://github.com/${owner}/${repo}.git`,
       webUrl: `https://github.com/${owner}/${repo}`,
@@ -138,7 +151,20 @@ export function parseSourceInput(raw) {
     };
   }
 
-  throw new Error(`Unsupported host "${host}". Use GitHub or herdr.dev/mods URLs.`);
+  throw new Error(`Unsupported host "${host}". Use GitHub or herdr.dev URLs.`);
+}
+
+// Subpaths are joined onto the clone directory, so reject anything that could escape it.
+/**
+ * @param {string|null} subpath
+ * @param {string} rawInput
+ */
+function validateSubpath(subpath, rawInput) {
+  if (!subpath) return;
+  const segments = String(subpath).split("/");
+  if (segments.some((s) => s === "" || s === "." || s === "..")) {
+    throw new Error(`Invalid subpath in "${rawInput}": path segments must not be empty, ".", or "..".`);
+  }
 }
 
 export async function resolveSourceInput(raw) {
@@ -229,6 +255,24 @@ export async function fetchSubpathLatestSha(source) {
   } catch {
     return null;
   }
+}
+
+export async function fetchRepoFileContent(source) {
+  if (!source?.owner || !source?.repo || !source.subpath) {
+    throw new Error("A repository subpath is required to download a file.");
+  }
+  const ref = source.branch ? `?ref=${encodeURIComponent(source.branch)}` : "";
+  const encodedPath = String(source.subpath).split("/").map(encodeURIComponent).join("/");
+  const url = `https://api.github.com/repos/${source.owner}/${source.repo}/contents/${encodedPath}${ref}`;
+  const res = await fetch(url, { headers: GH_HEADERS });
+  if (!res.ok) {
+    throw new Error(`GitHub API returned ${res.status} for ${source.owner}/${source.repo}/${source.subpath}`);
+  }
+  const data = await res.json();
+  if (data?.encoding !== "base64" || typeof data.content !== "string") {
+    throw new Error("GitHub API did not return file content.");
+  }
+  return Buffer.from(data.content, "base64").toString("utf8");
 }
 
 async function fetchIncomingCommits(owner, repo, installedSha, remoteSha, subpath = null) {
@@ -523,8 +567,93 @@ export async function cloneAndInspectRepo(source, targetModName = null) {
   }
 }
 
-export async function discoverCommunityMods(query = "") {
-  const q = query.trim() ? `topic:herdr-mod ${query.trim()}` : "topic:herdr-mod";
+export async function inspectLayoutRepo(source) {
+  const tmpDir = tmpRoot();
+  await fs.mkdir(tmpDir, { recursive: true });
+  const cloneDir = joinPath(
+    tmpDir,
+    `layout-clone-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  );
+
+  let commitSha = null;
+  let branch = source.branch;
+  let viaApi = false;
+
+  try {
+    const args = ["clone", "--depth", "1"];
+    if (source.branch) args.push("--branch", source.branch);
+    args.push(source.repoUrl, cloneDir);
+
+    let gitCloneErr = null;
+    try {
+      const cloneRes = await exec("git", args, { timeout: 60000 });
+      if (cloneRes.code === 0) {
+        const [shaRes, branchRes] = await Promise.all([
+          exec("git", ["rev-parse", "HEAD"], { cwd: cloneDir }),
+          exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd: cloneDir }),
+        ]);
+        commitSha = shaRes.code === 0 ? shaRes.stdout.trim().toLowerCase() : null;
+        const rawBranch = branchRes.code === 0 ? branchRes.stdout.trim() : null;
+        branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : source.branch;
+      } else {
+        gitCloneErr = (cloneRes.stderr || cloneRes.stdout || "git clone failed").trim();
+      }
+    } catch (err) {
+      gitCloneErr = String(err?.message ?? err ?? "git unavailable");
+    }
+
+    if (gitCloneErr) {
+      if (source.owner && source.repo) {
+        const apiRes = await downloadRepoViaGitHubApi(source, cloneDir);
+        commitSha = apiRes.commitSha;
+        branch = apiRes.branch;
+        viaApi = true;
+      } else {
+        throw new Error(gitCloneErr);
+      }
+    }
+
+    const candidates = [];
+    if (source.subpath) {
+      // Explicit path: must point at a .json layout file.
+      const absPath = joinPath(cloneDir, source.subpath);
+      if (!(await fs.exists(absPath).catch(() => false))) {
+        throw new Error(`Subpath "${source.subpath}" was not found in repository.`);
+      }
+      if (!source.subpath.endsWith(".json")) {
+        throw new Error(`Layout subpath must point to a .json file, got "${source.subpath}".`);
+      }
+      candidates.push({
+        name: basenameOf(source.subpath).replace(/\.json$/, ""),
+        subpath: normalizePath(source.subpath),
+        absPath,
+      });
+    } else {
+      // Convention: layout JSON files live in the repository's layouts/ directory.
+      const layoutsDir = joinPath(cloneDir, "layouts");
+      if (await fs.exists(layoutsDir).catch(() => false)) {
+        const entries = (await fs.readdir(layoutsDir)).sort();
+        for (const entry of entries) {
+          if (!entry.endsWith(".json")) continue;
+          candidates.push({
+            name: entry.replace(/\.json$/, ""),
+            subpath: `layouts/${entry}`,
+            absPath: joinPath(layoutsDir, entry),
+          });
+        }
+      }
+    }
+
+    return { cloneDir, commitSha, branch, viaApi, candidates };
+  } catch (err) {
+    await removeDirRecursive(cloneDir).catch(() => {});
+    throw err;
+  }
+}
+
+export async function discoverCommunityMods(query = "", kind = "mod") {
+  const topic = kind === "layout" ? "herdr-layout" : "herdr-mod";
+  const q = query.trim() ? `topic:${topic} ${query.trim()}` : `topic:${topic}`;
   const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&sort=updated&per_page=20`;
   const res = await fetch(url, {
     headers: {

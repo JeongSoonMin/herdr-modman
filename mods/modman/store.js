@@ -53,6 +53,10 @@ export function tmpRoot() {
   return joinPath(dataRoot(), "tmp");
 }
 
+export function layoutSourcesRoot() {
+  return joinPath(dataRoot(), "layout-sources");
+}
+
 export async function isSymlinkPath(targetPath) {
   if (!targetPath || window()?.platform === "windows") return false;
   try {
@@ -190,31 +194,70 @@ export function defaultState() {
   return {
     version: 1,
     mods: {},
+    layouts: {},
     disabled: {},
     settings: defaultSettings(),
   };
 }
 
+// Atomic JSON file replacement within herdr's fs/promises surface (no rename API):
+// write a temp file next to the target, then move it into place with `mv`.
+// Readers never observe a half-written file; on failure we fall back to a direct write.
+/**
+ * @param {string} filePath
+ * @param {string} content
+ */
+async function writeFileAtomic(filePath, content) {
+  const dir = parentDir(filePath);
+  await fs.mkdir(dir, { recursive: true });
+  if (window()?.platform === "windows") {
+    // No POSIX mv on Windows shells; keep the previous direct-write behavior there.
+    await fs.writeFile(filePath, content);
+    return;
+  }
+  const tmpPath = joinPath(dir, `.tmp-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  await fs.writeFile(tmpPath, content);
+  try {
+    const r = await exec("mv", [tmpPath, filePath], { timeout: 10_000 });
+    if (r.code !== 0) throw new Error(r.stderr || `mv failed with code ${r.code}`);
+  } catch {
+    // mv unavailable or failed — fall back to a direct write so data is never lost.
+    await fs.writeFile(filePath, content);
+    await fs.unlink(tmpPath).catch(() => {});
+  }
+}
+
 export async function loadState() {
   const path = statePath();
+  if (!(await fs.exists(path).catch(() => false))) return defaultState();
+  let text;
   try {
-    if (!(await fs.exists(path))) return defaultState();
-    const text = await fs.readFile(path, "utf8");
-    const parsed = JSON.parse(text);
-    const rawSettings = parsed?.settings && typeof parsed.settings === "object" ? parsed.settings : {};
-    return {
-      version: 1,
-      mods: parsed?.mods && typeof parsed.mods === "object" ? parsed.mods : {},
-      disabled: parsed?.disabled && typeof parsed.disabled === "object" ? parsed.disabled : {},
-      settings: {
-        ...defaultSettings(),
-        autoCheck: rawSettings.autoCheck !== false,
-        lastAutoCheckAt: typeof rawSettings.lastAutoCheckAt === "number" ? rawSettings.lastAutoCheckAt : null,
-      },
-    };
+    text = await fs.readFile(path, "utf8");
   } catch {
     return defaultState();
   }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // Corrupt state file: quarantine it instead of silently discarding, so the
+    // evidence stays on disk and a human can recover tracking data from it.
+    const corruptPath = `${path}.corrupt-${Date.now()}`;
+    await exec("mv", [path, corruptPath], { timeout: 10_000 }).catch(() => {});
+    return defaultState();
+  }
+  const rawSettings = parsed?.settings && typeof parsed.settings === "object" ? parsed.settings : {};
+  return {
+    version: 1,
+    mods: parsed?.mods && typeof parsed.mods === "object" ? parsed.mods : {},
+    layouts: parsed?.layouts && typeof parsed.layouts === "object" ? parsed.layouts : {},
+    disabled: parsed?.disabled && typeof parsed.disabled === "object" ? parsed.disabled : {},
+    settings: {
+      ...defaultSettings(),
+      autoCheck: rawSettings.autoCheck !== false,
+      lastAutoCheckAt: typeof rawSettings.lastAutoCheckAt === "number" ? rawSettings.lastAutoCheckAt : null,
+    },
+  };
 }
 
 export async function saveState(state) {
@@ -222,13 +265,14 @@ export async function saveState(state) {
   const payload = {
     version: 1,
     mods: state?.mods ?? {},
+    layouts: state?.layouts && typeof state.layouts === "object" ? state.layouts : {},
     disabled: state?.disabled ?? {},
     settings: {
       ...defaultSettings(),
       ...(state?.settings ?? {}),
     },
   };
-  await fs.writeFile(statePath(), `${JSON.stringify(payload, null, 2)}\n`);
+  await writeFileAtomic(statePath(), `${JSON.stringify(payload, null, 2)}\n`);
 }
 
 export async function hasBackupDir(name) {
@@ -298,8 +342,7 @@ export async function atomicSwapDir(stageDir, targetDir) {
 }
 
 export async function writeJsonFile(filePath, obj) {
-  await fs.mkdir(parentDir(filePath), { recursive: true });
-  await fs.writeFile(filePath, `${JSON.stringify(obj, null, 2)}\n`);
+  await writeFileAtomic(filePath, `${JSON.stringify(obj, null, 2)}\n`);
 }
 
 export async function readJsonFile(filePath, fallback = null) {

@@ -4,23 +4,29 @@ import { checking, closeOverlay, props, theme } from "herdr";
 import { defaultState, parentDir, saveState } from "./store.js";
 import { discoverCommunityMods } from "./sources.js";
 import {
+  addModToCurrentLayout,
   adoptDetectedGit,
   checkModHealth,
+  checkUpdatesForLayouts,
   checkUpdatesForMods,
   cleanupTmpDir,
   deleteLayout,
   deleteMod,
-  disableMod,
   enableMod,
   getAgentSyncStatus,
+  installLayoutFromSource,
   installModFromSource,
+  linkLayoutSource,
   linkModSource,
   openFolderInOS,
+  removeModFromCurrentLayout,
   rollbackMod,
   scanAllMods,
   setAgentSync,
   setAutoCheck,
   shouldAutoCheck,
+  syncLayoutSource,
+  unlinkLayoutSource,
   unlinkModSource,
   updateAllMods,
   updateMod,
@@ -59,12 +65,14 @@ export default class Modman extends View {
     this.filterTab = "installed";
     this.searchQuery = "";
     this.installMode = false;
+    this.installKind = "mod"; // install view target: "mod" | "layout"
     this.installUrl = "";
     this.installMergeKeys = true;
     this.installCandidates = null;
     this.discoverResults = null;
     this.discoverQuery = "";
     this.linkUrl = "";
+    this.layoutLinkUrl = "";
     this.focusedInput = null;
     this.agentSyncEnabled = false;
 
@@ -77,6 +85,7 @@ export default class Modman extends View {
     this.confirmDeleteLayout = null; // { name, deleteOrphans, cleanKeys } | null
     this.pendingForceUpdate = null;
     this.actionMenuOpen = false;
+    this.layoutMenuOpen = false; // ⋯ action menu in the layout detail header
     this.lastCheckByMod = {};
 
     this.searchInput = InputState.new({ placeholder: "Search mods, repos, layouts..." });
@@ -113,22 +122,31 @@ export default class Modman extends View {
     this.linkInput.on("focus", (_e, cx) => { this.focusedInput = "link"; cx.notify(); });
     this.linkInput.on("blur", (_e, cx) => { if (this.focusedInput === "link") this.focusedInput = null; cx.notify(); });
 
+    this.layoutLinkInput = InputState.new({ placeholder: "owner/repo, github.com/..., or herdr.dev/layouts/..." });
+    this.layoutLinkInput.on("change", (_e, cx) => {
+      this.layoutLinkUrl = this.layoutLinkInput.value();
+      cx.notify();
+    });
+    this.layoutLinkInput.on("focus", (_e, cx) => { this.focusedInput = "layout-link"; cx.notify(); });
+    this.layoutLinkInput.on("blur", (_e, cx) => { if (this.focusedInput === "layout-link") this.focusedInput = null; cx.notify(); });
+
     if (checking()) return;
 
-    this.runTask(cx, "Scanning mods…", async () => {
+    this.runTask(cx, "Scanning mods…", async (cx) => {
       await cleanupTmpDir();
       await this.reload();
-      if (shouldAutoCheck(this.state, this.mods)) {
+      if (shouldAutoCheck(this.state, this.mods, undefined, this.layouts)) {
         this.busyLabel = "Auto-checking updates…";
         cx.notify();
         const res = await checkUpdatesForMods(this.mods, this.state);
+        const resLay = await checkUpdatesForLayouts(this.layouts, this.state);
         this.state.settings.lastAutoCheckAt = Date.now();
         await saveState(this.state);
         await this.reload();
-        if (res.updatesFound > 0) {
+        if (res.updatesFound + resLay.updatesFound > 0) {
           this.statusMessage = {
             level: "info",
-            text: `Auto-check found ${res.updatesFound} update(s) available.`,
+            text: `Auto-check found ${res.updatesFound + resLay.updatesFound} update(s) available.`,
           };
         }
       }
@@ -136,7 +154,7 @@ export default class Modman extends View {
   }
 
   async close() {
-    for (const inp of [this.searchInput, this.installInput, this.discoverInput, this.linkInput]) {
+    for (const inp of [this.searchInput, this.installInput, this.discoverInput, this.linkInput, this.layoutLinkInput]) {
       try { inp?.release(); } catch {}
     }
   }
@@ -184,10 +202,7 @@ export default class Modman extends View {
   filteredMods() {
     const q = this.searchQuery.trim().toLowerCase();
     return this.mods.filter((m) => {
-      if (this.filterTab === "installed" && (m.shipped || !m.enabled)) return false;
-      if (this.filterTab === "updates" && (m.shipped || !m.hasUpdate)) return false;
-      if (this.filterTab === "disabled" && (m.shipped || m.enabled)) return false;
-      if (this.filterTab === "shipped" && !m.shipped) return false;
+      if (this.filterTab === "installed" && m.shipped) return false;
       if (!q) return true;
       const repo = m.meta?.source ? `${m.meta.source.owner ?? ""}/${m.meta.source.repo ?? ""}` : "";
       const lays = m.references.layouts.map((l) => l.layout).join(" ");
@@ -207,36 +222,39 @@ export default class Modman extends View {
     let installed = 0;
     let updates = 0;
     let disabled = 0;
-    let shipped = 0;
+    let inLayout = 0;
     for (const m of this.mods) {
-      if (m.shipped) {
-        shipped += 1;
-      } else {
-        if (m.enabled) installed += 1;
-        else disabled += 1;
-        if (m.hasUpdate && m.enabled) updates += 1;
-      }
+      if (m.shipped) continue;
+      installed += 1;
+      if (!m.enabled) disabled += 1;
+      if (m.hasUpdate && m.enabled) updates += 1;
+      if (m.inActiveLayout) inLayout += 1;
     }
-    return { installed, updates, disabled, shipped, all: this.mods.length, layouts: this.layouts.length };
+    return { installed, updates, disabled, inLayout, layouts: this.layouts.length };
   }
 
   onCheckAllUpdates(cx) {
-    this.runTask(cx, "Checking updates…", async () => {
+    this.runTask(cx, "Checking updates…", async (cx) => {
       const res = await checkUpdatesForMods(this.mods, this.state, (name, i, total) => {
         this.busyLabel = `Checking ${name} (${i}/${total})…`;
         cx.notify();
       });
+      const resLay = await checkUpdatesForLayouts(this.layouts, this.state, (name, i, total) => {
+        this.busyLabel = `Checking layout ${name} (${i}/${total})…`;
+        cx.notify();
+      });
       await this.reload();
+      const errors = res.errors.length + resLay.errors.length;
       this.statusMessage = {
-        level: res.errors.length > 0 ? "warning" : "info",
-        text: `Checked ${res.checked} tracked mod(s): ${res.updatesFound} update(s) available` +
-          (res.errors.length > 0 ? `, ${res.errors.length} error(s)` : "."),
+        level: errors > 0 ? "warning" : "info",
+        text: `Checked ${res.checked} mod(s) and ${resLay.checked} layout(s): ${res.updatesFound + resLay.updatesFound} update(s) available` +
+          (errors > 0 ? `, ${errors} error(s) — ${(res.errors[0] ?? resLay.errors[0])?.error}` : "."),
       };
     });
   }
 
   onUpdateAll(cx) {
-    this.runTask(cx, "Updating mods…", async () => {
+    this.runTask(cx, "Updating mods…", async (cx) => {
       const res = await updateAllMods(this.mods, this.state, (name, i, total) => {
         this.busyLabel = `Updating ${name} (${i}/${total})…`;
         cx.notify();
@@ -257,7 +275,7 @@ export default class Modman extends View {
   }
 
   onCheckSingleUpdate(cx, mod) {
-    this.runTask(cx, `Checking ${mod.name}…`, async () => {
+    this.runTask(cx, `Checking ${mod.name}…`, async (cx) => {
       const res = await checkUpdatesForMods([mod], this.state);
       await this.reload();
       if (res.errors.length > 0) {
@@ -272,7 +290,7 @@ export default class Modman extends View {
   }
 
   onUpdateSingle(cx, mod, force = false) {
-    this.runTask(cx, `Updating ${mod.name}…`, async () => {
+    this.runTask(cx, `Updating ${mod.name}…`, async (cx) => {
       const res = await updateMod(mod.name, this.state, { force });
       if (res.needsForce) {
         this.pendingForceUpdate = { name: mod.name, modifiedFiles: res.modifiedFiles };
@@ -296,7 +314,7 @@ export default class Modman extends View {
   }
 
   onRollback(cx, mod) {
-    this.runTask(cx, `Rolling back ${mod.name}…`, async () => {
+    this.runTask(cx, `Rolling back ${mod.name}…`, async (cx) => {
       const res = await rollbackMod(mod.name, this.state);
       this.pendingForceUpdate = null;
       await this.reload();
@@ -308,31 +326,37 @@ export default class Modman extends View {
   }
 
   onToggleEnabled(cx, mod) {
-    const action = mod.enabled ? "Disabling" : "Enabling";
-    this.runTask(cx, `${action} ${mod.name}…`, async () => {
-      if (mod.enabled) {
-        await disableMod(mod.name, this.state);
-        await this.reload();
-        this.selectedName = mod.name;
-        this.statusMessage = { level: "info", text: `Disabled "${mod.name}".` };
-      } else {
+    // Membership toggle: ON = referenced by the current layout. Enabling a
+    // globally disabled mod restores its files first, then adds it to the
+    // current layout automatically.
+    const willRemove = Boolean(mod.inActiveLayout);
+    this.runTask(cx, `${willRemove ? "Removing" : "Adding"} ${mod.name}…`, async (cx) => {
+      let detail = "";
+      if (willRemove) {
+        await removeModFromCurrentLayout(mod.name);
+      } else if (!mod.enabled) {
         const res = await enableMod(mod.name, this.state);
-        await this.reload();
-        this.selectedName = mod.name;
-        this.statusMessage = {
-          level: res.health.ok ? "success" : "warning",
-          text: res.health.ok
-            ? `Enabled "${mod.name}".`
-            : `Enabled "${mod.name}" with check warning: ${res.health.output}`,
-        };
+        const added = await addModToCurrentLayout(mod.name);
+        detail = added.changed ? ` Added to layout "${added.layout}".` : "";
+        if (!res.health.ok) detail += ` Check warning: ${res.health.output}`;
+      } else {
+        await addModToCurrentLayout(mod.name);
       }
+      await this.reload();
+      this.selectedName = mod.name;
+      this.statusMessage = {
+        level: "success",
+        text: willRemove
+          ? `Removed "${mod.name}" from the current layout. Files stay installed.`
+          : `Enabled "${mod.name}".${detail}`,
+      };
     });
   }
 
   onDeleteConfirmed(cx) {
     const req = this.confirmDelete;
     if (!req) return;
-    this.runTask(cx, req.isSelf ? "Uninstalling Modman…" : `Deleting ${req.name}…`, async () => {
+    this.runTask(cx, req.isSelf ? "Uninstalling Modman…" : `Deleting ${req.name}…`, async (cx) => {
       const res = await deleteMod(req.name, this.state, {
         cleanRefs: req.cleanRefs,
         removeData: req.removeData ?? true,
@@ -353,7 +377,7 @@ export default class Modman extends View {
   }
 
   onCheckHealth(cx, mod) {
-    this.runTask(cx, `Checking ${mod.name}…`, async () => {
+    this.runTask(cx, `Checking ${mod.name}…`, async (cx) => {
       const res = await checkModHealth(mod.path);
       this.lastCheckByMod[mod.name] = { ...res, at: Date.now() };
       this.statusMessage = {
@@ -364,7 +388,7 @@ export default class Modman extends View {
   }
 
   onAdoptGit(cx, mod) {
-    this.runTask(cx, `Linking ${mod.name}…`, async () => {
+    this.runTask(cx, `Linking ${mod.name}…`, async (cx) => {
       await adoptDetectedGit(mod.name, mod.detectedGit, this.state);
       await this.reload();
       this.statusMessage = { level: "success", text: `Adopted Git source for "${mod.name}".` };
@@ -374,7 +398,7 @@ export default class Modman extends View {
   onLinkSource(cx, mod) {
     const raw = this.linkUrl.trim();
     if (!raw) return;
-    this.runTask(cx, `Linking ${mod.name}…`, async () => {
+    this.runTask(cx, `Linking ${mod.name}…`, async (cx) => {
       const res = await linkModSource(mod.name, raw, this.state);
       this.linkUrl = "";
       this.linkInput.set_value("");
@@ -389,23 +413,71 @@ export default class Modman extends View {
   }
 
   onUnlinkSource(cx, mod) {
-    this.runTask(cx, `Unlinking ${mod.name}…`, async () => {
+    this.runTask(cx, `Unlinking ${mod.name}…`, async (cx) => {
       await unlinkModSource(mod.name, this.state);
       await this.reload();
       this.statusMessage = { level: "info", text: `Unlinked source for "${mod.name}".` };
     });
   }
 
+  onLinkLayoutSource(cx, layout) {
+    const raw = this.layoutLinkUrl.trim();
+    if (!raw) return;
+    this.runTask(cx, `Linking ${layout.name}…`, async (cx) => {
+      const res = await linkLayoutSource(layout.name, raw, this.state);
+      this.layoutLinkUrl = "";
+      this.layoutLinkInput.set_value("");
+      await this.reload();
+      this.statusMessage = res.needsSync
+        ? {
+            level: "info",
+            text: `Linked layout "${layout.name}" — click "Sync Latest" to align with upstream${res.meta?.remoteSha ? ` (${shortSha(res.meta.remoteSha)})` : ""}.`,
+          }
+        : { level: "success", text: `Linked layout "${layout.name}" to ${raw} — already up to date.` };
+    });
+  }
+
+  onUnlinkLayoutSource(cx, layout) {
+    this.runTask(cx, `Unlinking ${layout.name}…`, async (cx) => {
+      await unlinkLayoutSource(layout.name, this.state);
+      await this.reload();
+      this.statusMessage = { level: "info", text: `Unlinked source for "${layout.name}".` };
+    });
+  }
+
+  onSyncLayout(cx, layout) {
+    this.runTask(cx, `Syncing ${layout.name}…`, async (cx) => {
+      await syncLayoutSource(layout.name, this.state);
+      await this.reload();
+      this.statusMessage = { level: "success", text: `Synced "${layout.name}" from upstream.` };
+    });
+  }
+
+  onCheckSingleLayoutUpdate(cx, layout) {
+    this.runTask(cx, `Checking ${layout.name}…`, async (cx) => {
+      const res = await checkUpdatesForLayouts([layout], this.state);
+      await this.reload();
+      if (res.errors.length > 0) {
+        this.statusMessage = { level: "error", text: res.errors[0].error };
+      } else {
+        this.statusMessage = {
+          level: res.updatesFound > 0 ? "info" : "success",
+          text: res.updatesFound > 0 ? `Update available for layout "${layout.name}".` : `Layout "${layout.name}" is up to date.`,
+        };
+      }
+    });
+  }
+
   onInstall(cx, rawOverride = null, chosenSubpath = null) {
     const raw = (rawOverride ?? this.installUrl).trim();
     if (!raw) return;
-    this.runTask(cx, "Installing mod…", async () => {
+    this.runTask(cx, "Installing mod…", async (cx) => {
       const res = await installModFromSource(raw, this.state, {
         chosenSubpath,
         mergeKeys: this.installMergeKeys,
       });
       if (res.needsChoice) {
-        this.installCandidates = { raw, source: res.source, candidates: res.candidates };
+        this.installCandidates = { raw, source: res.source, candidates: res.candidates, kind: "mod" };
         this.statusMessage = {
           level: "info",
           text: `Repository contains ${res.candidates.length} mods. Choose one to install.`,
@@ -428,6 +500,37 @@ export default class Modman extends View {
     });
   }
 
+  onInstallLayout(cx, rawOverride = null, chosenSubpath = null) {
+    const raw = (rawOverride ?? this.installUrl).trim();
+    if (!raw) return;
+    this.runTask(cx, "Installing layout…", async (cx) => {
+      const res = await installLayoutFromSource(raw, this.state, { chosenSubpath });
+
+      if (res.needsChoice) {
+        this.installCandidates = { raw, source: res.source, candidates: res.candidates, kind: "layout" };
+        this.statusMessage = {
+          level: "info",
+          text: `Repository contains ${res.candidates.length} layouts. Choose one to install.`,
+        };
+        return;
+      }
+
+      // Single layout — installed with its git source recorded for update checks.
+      this.installCandidates = null;
+      this.installUrl = "";
+      this.installInput.set_value("");
+      this.installMode = false;
+      this.filterTab = "layouts";
+      await this.reload();
+      this.selectedLayoutName = res.name;
+      this.statusMessage = {
+        level: "success",
+        text: `Installed layout "${res.name}" — git source recorded for update checks` +
+          (res.viaApi ? " (via GitHub API)" : "."),
+      };
+    });
+  }
+
   onOpenFolder(cx, mod) {
     cx.spawn(async (cx) => {
       try {
@@ -441,7 +544,7 @@ export default class Modman extends View {
 
   onToggleAutoCheck(cx) {
     const next = this.state?.settings?.autoCheck === false;
-    this.runTask(cx, "Saving setting…", async () => {
+    this.runTask(cx, "Saving setting…", async (cx) => {
       await setAutoCheck(next, this.state);
       this.statusMessage = {
         level: "info",
@@ -452,7 +555,7 @@ export default class Modman extends View {
 
   onToggleAgentSync(cx) {
     const next = !this.agentSyncEnabled;
-    this.runTask(cx, "Updating AGENTS.local.md…", async () => {
+    this.runTask(cx, "Updating AGENTS.local.md…", async (cx) => {
       this.agentSyncEnabled = await setAgentSync(next);
       this.statusMessage = {
         level: "info",
@@ -464,11 +567,13 @@ export default class Modman extends View {
   }
 
   onDiscover(cx) {
-    this.runTask(cx, "Searching GitHub topic:herdr-mod…", async () => {
-      this.discoverResults = await discoverCommunityMods(this.discoverQuery);
+    const kind = this.installKind === "layout" ? "layout" : "mod";
+    const topic = kind === "layout" ? "herdr-layout" : "herdr-mod";
+    this.runTask(cx, `Searching GitHub topic:${topic}…`, async (cx) => {
+      this.discoverResults = await discoverCommunityMods(this.discoverQuery, kind);
       this.statusMessage = {
         level: "info",
-        text: `Found ${this.discoverResults.length} community repository(ies).`,
+        text: `Found ${this.discoverResults.length} community ${kind} repository(ies).`,
       };
     });
   }
@@ -543,46 +648,47 @@ export default class Modman extends View {
             div()
               .text_size(11.5)
               .text_color(t.dim)
-              .child(`${counts.installed} active · ${counts.updates} updates · ${counts.disabled} disabled`)
+              .child(`${counts.inLayout} in layout · ${counts.updates} updates · ${counts.disabled} disabled`)
           )
       )
       .child(
         h_flex()
           .gap(6)
           .items_center()
-          .child(
-            this.btn(t, "mm-check-all", "Check Updates", (_e, cx) => this.onCheckAllUpdates(cx), {
-              disabled: this.busy,
-              tooltip: "Check tracked repositories for new commits",
-            })
-          )
-          .child(
-            this.btn(
-              t,
-              "mm-update-all",
-              counts.updates > 0 ? `Update All (${counts.updates})` : "Update All",
-              (_e, cx) => this.onUpdateAll(cx),
-              {
-                primary: counts.updates > 0,
-                disabled: this.busy || counts.updates === 0,
-                tooltip: "Update all enabled mods that have upstream changes",
-              }
+          .when(!this.installMode, (el) =>
+            el.child(
+              this.btn(t, "mm-check-all", "Check Updates", (_e, cx) => this.onCheckAllUpdates(cx), {
+                disabled: this.busy,
+                tooltip: "Check tracked repositories for new commits",
+              })
             )
           )
-          .child(
-            this.btn(
-              t,
-              "mm-toggle-install",
-              this.installMode ? "Back to Mods" : "+ Install",
-              (_e, cx) => {
-                this.installMode = !this.installMode;
-                this.installCandidates = null;
-                this.actionMenuOpen = false;
-                if (this.installMode) this.installInput.focus();
-                cx.notify();
-              },
-              { primary: !this.installMode && counts.updates === 0 }
+          .when(!this.installMode, (el) =>
+            el.child(
+              this.btn(
+                t,
+                "mm-update-all",
+                counts.updates > 0 ? `Update All (${counts.updates})` : "Update All",
+                (_e, cx) => this.onUpdateAll(cx),
+                {
+                  primary: counts.updates > 0,
+                  disabled: this.busy || counts.updates === 0,
+                  tooltip: "Update all enabled mods that have upstream changes",
+                }
+              )
             )
+          )
+          .when(
+            this.installMode,
+            (el) =>
+              el.child(
+                this.btn(t, "mm-toggle-install", "Back", (_e, cx) => {
+                  this.installMode = false;
+                  this.installCandidates = null;
+                  this.actionMenuOpen = false;
+                  cx.notify();
+                }, {})
+              )
           )
           .when(Boolean(overlayId), (el) =>
             el.child(
@@ -606,12 +712,8 @@ export default class Modman extends View {
 
   renderFilterBar(t, counts) {
     const tabs = [
-      { id: "installed", label: `Installed (${counts.installed})` },
-      { id: "updates", label: `Updates (${counts.updates})` },
-      { id: "disabled", label: `Disabled (${counts.disabled})` },
-      { id: "shipped", label: `Shipped (${counts.shipped})` },
+      { id: "installed", label: `Mods (${counts.installed})` },
       { id: "layouts", label: `Layouts (${counts.layouts})` },
-      { id: "all", label: `All (${counts.all})` },
     ];
     return h_flex()
       .h(40)
@@ -644,6 +746,7 @@ export default class Modman extends View {
                 .on_click((_e, cx) => {
                   this.filterTab = tab.id;
                   this.actionMenuOpen = false;
+                  this.layoutMenuOpen = false;
                   this.confirmDeleteLayout = null;
                   if (tab.id === "layouts") {
                     const visibleLayouts = this.filteredLayouts();
@@ -663,16 +766,43 @@ export default class Modman extends View {
           )
       )
       .child(
-        Input.new(this.searchInput)
-          .w(240)
-          .h(26)
-          .px(8)
-          .rounded(6)
-          .border_1()
-          .border_color(this.focusedInput === "search" ? t.accent : t.input)
-          .bg(t.background)
-          .text_size(11.5)
-          .text_color(t.foreground)
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(
+            h_flex()
+              .id("mm-toggle-install")
+              .h(24)
+              .px(9)
+              .items_center()
+              .rounded(6)
+              .text_size(11.5)
+              .font_medium()
+              .cursor_pointer()
+              .bg(t.popover)
+              .text_color(t.accent)
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => {
+                this.installMode = true;
+                this.installCandidates = null;
+                this.actionMenuOpen = false;
+                this.installInput.focus();
+                cx.notify();
+              })
+              .child("+ Install")
+          )
+          .child(
+            Input.new(this.searchInput)
+              .w(240)
+              .h(26)
+              .px(8)
+              .rounded(6)
+              .border_1()
+              .border_color(this.focusedInput === "search" ? t.accent : t.input)
+              .bg(t.background)
+              .text_size(11.5)
+              .text_color(t.foreground)
+          )
       );
   }
 
@@ -741,7 +871,7 @@ export default class Modman extends View {
                     .truncate()
                     .text_size(12.5)
                     .font_semibold()
-                    .text_color(mod.enabled ? t.foreground : t.dim)
+                    .text_color(mod.shipped || mod.isSelf || mod.inActiveLayout ? t.foreground : t.dim)
                     .child(mod.name)
                 )
                 .child(
@@ -751,7 +881,8 @@ export default class Modman extends View {
                     .when(mod.hasUpdate, (el) => el.child(this.badge(t, "Update", t.accent)))
                     .when(mod.needsSync, (el) => el.child(this.badge(t, "Sync", t.ansi3 ?? t.done)))
                     .when(mod.locallyModified, (el) => el.child(this.badge(t, "Modified", t.ansi3 ?? t.done)))
-                    .when(!mod.enabled, (el) => el.child(this.badge(t, "Disabled", t.dim)))
+                    .when(!mod.shipped && (mod.isSelf || mod.inActiveLayout), (el) => el.child(this.badge(t, "Enabled", t.done)))
+                    .when(!mod.shipped && !mod.isSelf && !mod.inActiveLayout, (el) => el.child(this.badge(t, "Disabled", t.dim)))
                     .when(mod.shipped, (el) => el.child(this.badge(t, "Shipped", t.muted)))
                     .when(mod.isSymlink, (el) => el.child(this.badge(t, "Symlink", t.ansi4 ?? t.accent)))
                 )
@@ -807,6 +938,9 @@ export default class Modman extends View {
             .on_click((_e, cx) => {
               this.selectedLayoutName = lay.name;
               this.confirmDeleteLayout = null;
+              this.layoutMenuOpen = false;
+              this.layoutLinkUrl = "";
+              this.layoutLinkInput.set_value("");
               cx.notify();
             })
             .child(
@@ -828,7 +962,10 @@ export default class Modman extends View {
                   h_flex()
                     .gap(4)
                     .flex_none()
+                    .when(lay.isActive, (el) => el.child(this.badge(t, "Active", t.accent)))
                     .when(mods.length > 0, (el) => el.child(this.badge(t, `${mods.length} mod${mods.length === 1 ? "" : "s"}`, t.accent)))
+                    .when(lay.hasUpdate, (el) => el.child(this.badge(t, "Update", t.accent)))
+                    .when(lay.needsSync, (el) => el.child(this.badge(t, "Sync", t.ansi3 ?? t.done)))
                     .when(lay.shipped, (el) => el.child(this.badge(t, "Shipped", t.muted)))
                 )
             )
@@ -857,7 +994,7 @@ export default class Modman extends View {
   onDeleteLayoutConfirmed(cx) {
     const req = this.confirmDeleteLayout;
     if (!req) return;
-    this.runTask(cx, `Deleting layout ${req.name}…`, async () => {
+    this.runTask(cx, `Deleting layout ${req.name}…`, async (cx) => {
       const res = await deleteLayout(req.name, this.state, {
         deleteOrphanMods: req.deleteOrphans,
         cleanKeys: req.cleanKeys,
@@ -887,17 +1024,114 @@ export default class Modman extends View {
     const orphans = layout.orphanMods ?? [];
     const deletePending = this.confirmDeleteLayout?.name === layout.name ? this.confirmDeleteLayout : null;
 
+    const lmeta = layout.meta;
+    const lsource = lmeta?.source ?? null;
+
+    // Header controls mirror mod management: a primary update/sync action plus
+    // a ⋯ menu holding check/sync/unlink and the (guarded) delete action.
     const headerControls = [];
-    if (!layout.shipped) {
+    if (layout.shipped) {
       headerControls.push(
-        this.btn(t, "mm-lay-act-delete", "Delete Layout", (_e, cx) => {
-          this.confirmDeleteLayout = {
-            name: layout.name,
-            deleteOrphans: orphans.length > 0,
-            cleanKeys: true,
-          };
-          cx.notify();
-        }, { danger: true, disabled: this.busy })
+        this.btn(t, "mm-lay-act-folder", "Open Folder", (_e, cx) => this.onOpenLayoutFolder(cx, layout), {
+          tooltip: layout.filePath,
+        })
+      );
+    } else {
+      if (lsource && (layout.hasUpdate || layout.needsSync)) {
+        headerControls.push(
+          this.btn(t, "mm-lay-act-sync", layout.hasUpdate ? "Update" : "Sync Latest", (_e, cx) => this.onSyncLayout(cx, layout), {
+            primary: true,
+            disabled: this.busy,
+            tooltip: layout.needsSync && !layout.hasUpdate
+              ? "Download latest upstream commit to establish local tracking baseline"
+              : null,
+          })
+        );
+      }
+
+      const group1 = [];
+      if (lsource) {
+        group1.push(
+          this.menuItem(t, "mm-lay-menu-check-up", "Check for Updates", (_e, cx) => this.onCheckSingleLayoutUpdate(cx, layout), { disabled: this.busy, menuStateKey: "layoutMenuOpen" }),
+          this.menuItem(t, "mm-lay-menu-sync", layout.needsSync ? "Sync Latest" : "Re-sync from Upstream", (_e, cx) => this.onSyncLayout(cx, layout), { disabled: this.busy, menuStateKey: "layoutMenuOpen" })
+        );
+      }
+
+      const group2 = [
+        this.menuItem(t, "mm-lay-menu-folder", "Open Folder", (_e, cx) => this.onOpenLayoutFolder(cx, layout), { menuStateKey: "layoutMenuOpen" }),
+      ];
+      if (lsource?.webUrl) {
+        group2.push(
+          this.menuItem(t, "mm-lay-menu-repo", "Open on GitHub", (_e, cx) => cx.open_url(lsource.webUrl), { rightText: "↗", menuStateKey: "layoutMenuOpen" })
+        );
+      }
+      if (lsource) {
+        group2.push(
+          this.menuItem(t, "mm-lay-menu-unlink", "Unlink Source", (_e, cx) => this.onUnlinkLayoutSource(cx, layout), { disabled: this.busy, menuStateKey: "layoutMenuOpen" })
+        );
+      }
+
+      const menuItems = [
+        ...(group1.length > 0 ? [...group1, this.menuDivider(t)] : []),
+        ...group2,
+        this.menuDivider(t),
+        this.menuItem(
+          t,
+          "mm-lay-menu-delete",
+          layout.isActive ? "Delete Layout (active — switch first)" : "Delete Layout",
+          (_e, cx) => {
+            if (layout.isActive) return; // ops-level guard also rejects this
+            this.confirmDeleteLayout = {
+              name: layout.name,
+              deleteOrphans: orphans.length > 0,
+              cleanKeys: true,
+            };
+            cx.notify();
+          },
+          { danger: true, disabled: this.busy || layout.isActive, menuStateKey: "layoutMenuOpen" }
+        ),
+      ];
+
+      headerControls.push(
+        Popover.new("mm-layout-actions-popover")
+          .anchor("top_right")
+          .open(this.layoutMenuOpen)
+          .on_open_change((open, cx) => {
+            this.layoutMenuOpen = open;
+            cx.notify();
+          })
+          .trigger(
+            h_flex()
+              .id("mm-lay-act-more")
+              .w(28)
+              .h(26)
+              .items_center()
+              .justify_center()
+              .rounded(6)
+              .border_1()
+              .border_color(this.layoutMenuOpen ? t.accent : (t.input ?? t.border))
+              .bg(this.layoutMenuOpen ? t.hover : (t.raised ?? t.surface))
+              .text_size(13)
+              .font_semibold()
+              .text_color(t.foreground)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .tooltip("More actions")
+              .child("⋯")
+          )
+          .content(
+            v_flex()
+              .w(240)
+              .mt(4)
+              .p(4)
+              .gap(2)
+              .rounded(8)
+              .border_1()
+              .border_color(t.border)
+              .bg(t.popover)
+              .shadow_md()
+              .children(menuItems)
+          )
       );
     }
 
@@ -982,6 +1216,116 @@ export default class Modman extends View {
             .child("Shipped by Herdr — listed for reference; shipped layouts cannot be deleted."),
         ])
       );
+    } else {
+      const lmeta = layout.meta;
+      const lsource = lmeta?.source ?? null;
+      if (lsource) {
+        const repoLabel =
+          lsource.owner && lsource.repo ? `${lsource.owner}/${lsource.repo}` : lsource.webUrl || lsource.repoUrl;
+        const shaDisplay = layout.needsSync
+          ? "linked · unsynced"
+          : layout.hasUpdate
+            ? `${shortSha(lmeta.installedSha)} → ${shortSha(lmeta.remoteSha)}`
+            : shortSha(lmeta.installedSha);
+        cards.push(
+          this.renderSectionCard(
+            t,
+            "Source & Tracking",
+            [
+              lsource.webUrl
+                ? h_flex()
+                    .gap(6)
+                    .items_center()
+                    .child(div().text_size(11.5).text_color(t.muted).flex_none().child("Repo:"))
+                    .child(
+                      div()
+                        .id(`mm-lay-open-repo-${layout.name}`)
+                        .cursor_pointer()
+                        .hover((el) => el.text_color(t.accent))
+                        .on_click((_e, cx) => cx.open_url(lsource.webUrl))
+                        .text_size(11.5)
+                        .text_color(t.foreground)
+                        .child(repoLabel)
+                    )
+                : div().text_size(11.5).text_color(t.muted).child(`Repo: ${lsource.repoUrl}`),
+              div()
+                .text_size(11.5)
+                .text_color(t.muted)
+                .child(
+                  `Branch: ${lsource.branch ?? "default"}` +
+                    (lsource.subpath ? ` · Subpath: ${lsource.subpath}` : "") +
+                    ` · Commit: ${shaDisplay}`
+                ),
+              lmeta.lastCheckedAt || lmeta.lastSyncedAt
+                ? div()
+                    .text_size(10.5)
+                    .text_color(t.dim)
+                    .child(
+                      `Last checked: ${lmeta.lastCheckedAt ? new Date(lmeta.lastCheckedAt).toLocaleString() : "never"}${
+                        lmeta.lastSyncedAt ? ` · Last synced: ${new Date(lmeta.lastSyncedAt).toLocaleString()}` : ""
+                      }`
+                    )
+                : null,
+              lmeta.lastError
+                ? div().text_size(10.5).text_color(t.danger ?? t.error ?? t.muted).child(`Last error: ${lmeta.lastError}`)
+                : null,
+            ].filter(Boolean),
+            h_flex()
+              .gap(6)
+              .items_center()
+              .children([
+                this.btn(
+                  t,
+                  "mm-lay-sync",
+                  layout.hasUpdate || layout.needsSync ? "Sync Latest" : "Re-sync",
+                  (_e, cx) => this.onSyncLayout(cx, layout),
+                  {
+                    primary: layout.hasUpdate || layout.needsSync,
+                    disabled: this.busy,
+                    tooltip: "Download the latest upstream version of this layout file (the current file is backed up first)",
+                  }
+                ),
+                this.btn(t, "mm-lay-check", "Check Updates", (_e, cx) => this.onCheckSingleLayoutUpdate(cx, layout), {
+                  disabled: this.busy,
+                }),
+                this.btn(t, "mm-lay-unlink", "Unlink", (_e, cx) => this.onUnlinkLayoutSource(cx, layout), {
+                  disabled: this.busy,
+                }),
+              ])
+          )
+        );
+      } else {
+        cards.push(
+          this.renderSectionCard(t, "Source & Tracking", [
+            div()
+              .text_size(11.5)
+              .text_color(t.dim)
+              .child(
+                "No upstream repository linked yet. Link one below to enable update checks."
+              ),
+            h_flex()
+              .gap(6)
+              .items_center()
+              .child(
+                Input.new(this.layoutLinkInput)
+                  .flex_1()
+                  .h(26)
+                  .px(8)
+                  .rounded(6)
+                  .border_1()
+                  .border_color(this.focusedInput === "layout-link" ? t.accent : t.input)
+                  .bg(t.background)
+                  .text_size(11.5)
+                  .text_color(t.foreground)
+              )
+              .child(
+                this.btn(t, "mm-lay-link-btn", "Link Source", (_e, cx) => this.onLinkLayoutSource(cx, layout), {
+                  disabled: this.busy || !this.layoutLinkUrl.trim(),
+                })
+              ),
+          ])
+        );
+      }
     }
 
     cards.push(
@@ -995,11 +1339,19 @@ export default class Modman extends View {
               const installed = this.mods.find((m) => m.name === mn);
               return this.textLink(t, `mm-lay-mod-${mn}`, mn, (_e, cx) => {
                 if (!installed) return;
-                this.filterTab = installed.shipped || !installed.enabled ? "all" : "installed";
+                if (installed.shipped) {
+                  this.statusMessage = {
+                    level: "info",
+                    text: `"${mn}" is bundled with Herdr — built-in mods aren't listed in Modman.`,
+                  };
+                  cx.notify();
+                  return;
+                }
+                this.filterTab = "installed";
                 this.selectedName = mn;
                 this.confirmDeleteLayout = null;
                 cx.notify();
-              }, { dim: !installed, tooltip: installed ? `Open ${mn}` : `${mn} is not installed` });
+              }, { dim: !installed, tooltip: !installed ? `${mn} is not installed` : installed.shipped ? `Bundled with Herdr` : `Open ${mn}` });
             })
           ),
         orphans.length > 0
@@ -1054,6 +1406,9 @@ export default class Modman extends View {
                       .text_color(t.foreground)
                       .child(layout.name)
                   )
+                  .when(layout.isActive, (el) => el.child(this.badge(t, "Active", t.accent)))
+                  .when(layout.hasUpdate, (el) => el.child(this.badge(t, "Update Available", t.accent)))
+                  .when(layout.needsSync, (el) => el.child(this.badge(t, "Needs Sync", t.ansi3 ?? t.done)))
                   .when(layout.shipped, (el) => el.child(this.badge(t, "Shipped", t.muted)))
               )
               .child(h_flex().flex_none().gap(8).items_center().children(headerControls))
@@ -1147,7 +1502,7 @@ export default class Modman extends View {
       .child(label);
   }
 
-  menuItem(t, id, label, onClick, { danger = false, disabled = false, rightText = null } = {}) {
+  menuItem(t, id, label, onClick, { danger = false, disabled = false, rightText = null, menuStateKey = "actionMenuOpen" } = {}) {
     return h_flex()
       .id(id)
       .h(27)
@@ -1164,7 +1519,7 @@ export default class Modman extends View {
           .cursor_pointer()
           .hover((s) => s.bg(t.hover))
           .on_click((e, cx) => {
-            this.actionMenuOpen = false;
+            this[menuStateKey] = false;
             onClick(e, cx);
             cx.notify();
           })
@@ -1232,14 +1587,18 @@ export default class Modman extends View {
         }
       }
 
-      if (!mod.isSelf) {
+      if (!mod.isSelf && !mod.shipped) {
         headerControls.push(
           this.toggleSwitch(
             t,
             "mm-act-toggle",
-            mod.enabled,
+            Boolean(mod.inActiveLayout),
             this.busy,
-            mod.enabled ? "Disable mod" : "Enable mod",
+            mod.inActiveLayout
+              ? "Remove from current layout (files stay installed)"
+              : mod.enabled
+                ? "Add to current layout"
+                : "Enable and add to current layout",
             (_e, cx) => this.onToggleEnabled(cx, mod)
           )
         );
@@ -1771,7 +2130,8 @@ export default class Modman extends View {
                   )
                   .when(mod.isSelf, (el) => el.child(this.badge(t, "Self", t.accent)))
                   .when(mod.shipped, (el) => el.child(this.badge(t, "Shipped", t.muted)))
-                  .when(!mod.enabled, (el) => el.child(this.badge(t, "Disabled", t.dim)))
+                  .when(!mod.shipped && mod.inActiveLayout, (el) => el.child(this.badge(t, "Enabled", t.done)))
+                  .when(!mod.shipped && !mod.inActiveLayout, (el) => el.child(this.badge(t, "Disabled", t.dim)))
                   .when(mod.hasUpdate, (el) => el.child(this.badge(t, "Update Available", t.accent)))
                   .when(mod.needsSync, (el) => el.child(this.badge(t, "Needs Sync", t.ansi3 ?? t.done)))
               )
@@ -1780,6 +2140,31 @@ export default class Modman extends View {
           .child(div().text_size(11.5).text_color(t.dim).child(subtitleText))
       )
       .children(cards);
+  }
+
+  installKindChip(t, id, kind, label) {
+    const active = this.installKind === kind;
+    return h_flex()
+      .id(id)
+      .h(24)
+      .px(9)
+      .items_center()
+      .rounded(6)
+      .text_size(11.5)
+      .font_medium()
+      .cursor_pointer()
+      .bg(active ? t.selected : t.popover)
+      .text_color(active ? t.foreground : t.dim)
+      .hover((s) => s.bg(active ? t.selected : t.hover).text_color(t.foreground))
+      .on_click((_e, cx) => {
+        if (this.installKind === kind) return;
+        this.installKind = kind;
+        this.installCandidates = null;
+        this.discoverResults = null;
+        this.statusMessage = null;
+        cx.notify();
+      })
+      .child(label);
   }
 
   renderInstallView(t) {
@@ -1791,7 +2176,17 @@ export default class Modman extends View {
       .gap(14)
       .overflow_y_scrollbar()
       .child(
-        this.renderSectionCard(t, "Install from GitHub or herdr.dev/mods", [
+        this.renderSectionCard(
+          t,
+          this.installKind === "layout"
+            ? "Install layout from a repository"
+            : "Install from GitHub or herdr.dev/mods",
+          [
+            h_flex().gap(4).items_center().children([
+              div().text_size(11).text_color(t.dim).child("Type:"),
+              this.installKindChip(t, "mm-install-kind-mod", "mod", "Mod"),
+              this.installKindChip(t, "mm-install-kind-layout", "layout", "Layout"),
+            ]),
           h_flex()
             .gap(8)
             .items_center()
@@ -1808,40 +2203,56 @@ export default class Modman extends View {
                 .text_color(t.foreground)
             )
             .child(
-              this.btn(t, "mm-install-go", "Install", (_e, cx) => this.onInstall(cx), {
-                primary: true,
-                disabled: this.busy || !this.installUrl.trim(),
-              })
+              this.btn(
+                t,
+                "mm-install-go",
+                "Install",
+                (_e, cx) => (this.installKind === "layout" ? this.onInstallLayout(cx) : this.onInstall(cx)),
+                {
+                  primary: true,
+                  disabled: this.busy || !this.installUrl.trim(),
+                }
+              )
             ),
-          h_flex()
-            .id("mm-merge-keys-toggle")
-            .gap(6)
-            .items_center()
-            .cursor_pointer()
-            .on_click((_e, cx) => {
-              this.installMergeKeys = !this.installMergeKeys;
-              cx.notify();
-            })
-            .child(
-              h_flex()
-                .w(14)
-                .h(14)
+          this.installKind === "mod"
+            ? h_flex()
+                .id("mm-merge-keys-toggle")
+                .gap(6)
                 .items_center()
-                .justify_center()
-                .rounded(3)
-                .border_1()
-                .border_color(this.installMergeKeys ? t.accent : t.input)
-                .bg(this.installMergeKeys ? t.accent : t.background)
-                .text_size(10)
-                .text_color(t.accent_foreground ?? t.solid_foreground)
-                .child(this.installMergeKeys ? "✓" : "")
-            )
-            .child(
-              div()
-                .text_size(11.5)
-                .text_color(t.muted)
-                .child("Merge non-conflicting shortcuts from repo keys.json if present")
-            ),
+                .cursor_pointer()
+                .on_click((_e, cx) => {
+                  this.installMergeKeys = !this.installMergeKeys;
+                  cx.notify();
+                })
+                .child(
+                  h_flex()
+                    .w(14)
+                    .h(14)
+                    .items_center()
+                    .justify_center()
+                    .rounded(3)
+                    .border_1()
+                    .border_color(this.installMergeKeys ? t.accent : t.input)
+                    .bg(this.installMergeKeys ? t.accent : t.background)
+                    .text_size(10)
+                    .text_color(t.accent_foreground ?? t.solid_foreground)
+                    .child(this.installMergeKeys ? "✓" : "")
+                )
+                .child(
+                  div()
+                    .text_size(11.5)
+                    .text_color(t.muted)
+                    .child("Merge non-conflicting shortcuts from repo keys.json if present")
+                )
+            : null,
+          this.installKind === "layout"
+            ? div()
+                .text_size(11)
+                .text_color(t.dim)
+                .child(
+                  "Scans layouts/*.json in the repository (or an explicit path to a .json file). Installs into ~/.config/herdr-app/layouts/ and records the git source for update checks."
+                )
+            : null,
           this.installCandidates
             ? v_flex()
                 .pt(4)
@@ -1851,7 +2262,7 @@ export default class Modman extends View {
                     .text_size(11.5)
                     .font_semibold()
                     .text_color(t.foreground)
-                    .child(`Select a mod from ${this.installCandidates.source.owner}/${this.installCandidates.source.repo}:`)
+                    .child(`Select a ${this.installCandidates.kind === "layout" ? "layout" : "mod"} from ${this.installCandidates.source.owner}/${this.installCandidates.source.repo}:`)
                 )
                 .children(
                   this.installCandidates.candidates.map((cand) =>
@@ -1873,7 +2284,10 @@ export default class Modman extends View {
                           t,
                           `mm-cand-install-${cand.name}`,
                           "Install",
-                          (_e, cx) => this.onInstall(cx, this.installCandidates.raw, cand.subpath),
+                          (_e, cx) =>
+                            this.installCandidates.kind === "layout"
+                              ? this.onInstallLayout(cx, this.installCandidates.raw, cand.subpath)
+                              : this.onInstall(cx, this.installCandidates.raw, cand.subpath),
                           { primary: true, disabled: this.busy }
                         )
                       )
@@ -1885,7 +2299,9 @@ export default class Modman extends View {
       .child(
         this.renderSectionCard(
           t,
-          "Discover Community Mods (GitHub topic:herdr-mod)",
+          this.installKind === "layout"
+            ? "Discover Community Layouts (GitHub topic:herdr-layout)"
+            : "Discover Community Mods (GitHub topic:herdr-mod)",
           [
             h_flex()
               .gap(8)
@@ -1903,16 +2319,24 @@ export default class Modman extends View {
                   .text_color(t.foreground)
               )
               .child(
-                this.btn(t, "mm-discover-go", "Load Community Mods", (_e, cx) => this.onDiscover(cx), {
-                  disabled: this.busy,
-                })
+                this.btn(
+                  t,
+                  "mm-discover-go",
+                  this.installKind === "layout" ? "Load Community Layouts" : "Load Community Mods",
+                  (_e, cx) => this.onDiscover(cx),
+                  { disabled: this.busy },
+                ),
               ),
             ...(this.discoverResults === null
               ? [
                   div()
                     .text_size(11.5)
                     .text_color(t.dim)
-                    .child("Click \"Load Community Mods\" to browse public GitHub repositories tagged with herdr-mod."),
+                    .child(
+                      this.installKind === "layout"
+                        ? "Click \"Load Community Layouts\" to browse public GitHub repositories tagged with herdr-layout."
+                        : "Click \"Load Community Mods\" to browse public GitHub repositories tagged with herdr-mod.",
+                    ),
                 ]
               : this.discoverResults.length === 0
                 ? [div().text_size(11.5).text_color(t.dim).child("No repositories matched your filter.")]
@@ -1957,7 +2381,10 @@ export default class Modman extends View {
                               t,
                               `mm-disc-inst-${repo.fullName}`,
                               "Install",
-                              (_e, cx) => this.onInstall(cx, repo.fullName),
+                              (_e, cx) =>
+                                this.installKind === "layout"
+                                  ? this.onInstallLayout(cx, repo.fullName)
+                                  : this.onInstall(cx, repo.fullName),
                               { primary: true, disabled: this.busy }
                             )
                           )
@@ -2057,6 +2484,7 @@ export default class Modman extends View {
       .on_key_down((e, cx) => {
         if (e.key === "escape") {
           if (this.actionMenuOpen) this.actionMenuOpen = false;
+          else if (this.layoutMenuOpen) this.layoutMenuOpen = false;
           else if (this.confirmDeleteLayout) this.confirmDeleteLayout = null;
           else if (this.confirmDelete) this.confirmDelete = null;
           else if (this.pendingForceUpdate) this.pendingForceUpdate = null;
