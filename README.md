@@ -2,13 +2,14 @@
 
 Native plugin (mod) manager overlay for [Herdr](https://herdr.dev) (`modman`).
 
-Manage all installed Herdr mods from a single `840×600` overlay without editing layout files—list installed mods, check for upstream updates, update individual mods or all outdated mods at once, enable/disable mods safely, delete mods, and install or discover community mods.
+Manage all installed Herdr mods and layouts from a single `840×600` overlay without editing layout files—list installed mods, check for upstream updates, update individual mods or all outdated mods at once, enable/disable mods safely, delete mods, install and sync layouts from git sources, and discover community mods and layouts.
 
 ![Modman](preview.png)
 
 ## Features
 
 - **Mods Overview:** Lists user mods and disabled mods with status badges (`Update`, `Sync`, `Modified`, `Disabled`, `Symlink`), search, filter tabs (`Mods`, `Layouts`) with a `+ Install` entry in the tab bar, and an `Open Folder` shortcut.
+- **Layout Management:** The `Layouts` tab lists every personal layout with its upstream status; install layouts from GitHub / `herdr.dev/layouts` repositories (single files or the monorepo `layouts/` convention) via the install view's `Mod` / `Layout` switch, refresh a linked layout with one-click `Sync Latest`, discover community layouts tagged `herdr-layout`, remove a mod from the current layout without uninstalling it, and delete layouts safely — deleting the active layout is blocked.
 - **Update All & Individual Update:** Checks linked GitHub / `herdr.dev/mods` repositories (with subpath-aware checking for monorepos and a `git`-less GitHub REST API fallback), auto-checks on startup with a toggleable 1-hour cooldown, previews incoming commit summaries, and updates either a single mod (`Update` / `Sync Latest` / `Reinstall`) or only the enabled mods that actually have updates (`Update All`).
 - **Safe Updates, Verification & Rollback:**
   - Computes SHA-256 file hashes to detect local edits before overwriting (`Force Update` option if you want to overwrite anyway).
@@ -16,9 +17,9 @@ Manage all installed Herdr mods from a single `840×600` overlay without editing
   - Supports manual one-click **Rollback** to the previous backup.
 - **Enable / Disable (`Disable` ↔ `Enable`):** Moves user mods cleanly between `~/.config/herdr-app/mods/` and `~/.config/herdr-app/data/modman/disabled/`, stashing and restoring references in personal `layouts/*.json` and `keys.json` automatically (with safeguards against breaking root/sole-child layout containers). Adding a mod to the current layout reuses the placement other layouts already use for it — sidebar lists, panel stacks, block ids from its palette — instead of appending a stray column at the layout root.
 - **Delete & Self-Uninstall:** Permanently deletes a mod and its backups, with an option to also strip its blocks and keybindings from personal layouts and `keys.json`. `Modman` also supports self-uninstallation (`Uninstall Modman`)—closing the overlay automatically and preserving any disabled mods in `data/modman/disabled/` if present.
-- **Source Linking & Git Adoption:** Automatically detects `.git` repositories on existing or symlinked mods (`Adopt`), or lets you manually link any `owner/repo`, GitHub URL, or `herdr.dev/mods/...` URL.
+- **Source Linking & Git Adoption:** Automatically detects `.git` repositories on existing or symlinked mods (`Adopt`), or lets you manually link any `owner/repo` (optionally with `/tree/<branch>/<subpath>`), GitHub URL, or `herdr.dev/mods/...` / `herdr.dev/layouts/...` URL — for both mods and layouts.
 - **Agent Auto-Tracking (`AGENTS.local.md` + `.modman.json`):** Toggle `Agent Sync: On` in the footer (or install via `RECIPE.md`) to add a managed rule block to `~/.config/herdr-app/AGENTS.local.md`. When your Herdr agent installs another mod from GitHub/`herdr.dev/mods`, writing `mods/<name>/.modman.json` automatically registers that mod in Modman on the next scan.
-- **Install & Community Discovery:** Install directly from GitHub / `herdr.dev/mods` URLs (including monorepos with multiple mods under `mods/` and optional `keys.json` merging), or browse public GitHub repositories tagged with `herdr-mod`.
+- **Install & Community Discovery:** Install directly from GitHub / `herdr.dev/mods` URLs (including monorepos with multiple mods under `mods/` and optional `keys.json` merging), or browse public GitHub repositories tagged `herdr-mod` (mods) or `herdr-layout` (layouts).
 
 ## Prerequisites
 
@@ -51,9 +52,10 @@ No layout cloning or JSON editing is required—`modman` runs as an overlay moda
 
 All metadata, disabled mod archives, and update backups live inside Herdr's standard mod data directory:
 
-- `~/.config/herdr-app/data/modman/state.json` — source links, commit SHAs, file hashes, stashed layout/key references
+- `~/.config/herdr-app/data/modman/state.json` — mod and layout source links, commit SHAs, file hashes, stashed layout/key references
 - `~/.config/herdr-app/data/modman/disabled/<name>/` — disabled mods
 - `~/.config/herdr-app/data/modman/backups/<name>/` — previous version snapshot created before updates
+- `~/.config/herdr-app/data/modman/backups/layouts/` — previous version snapshot of a layout JSON taken before syncing it from upstream
 
 ## Publishing to Herdr Gallery
 
