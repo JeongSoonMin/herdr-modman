@@ -796,6 +796,16 @@ export async function scanAllMods(stateInput = null) {
   const layoutsOut = [];
   if (!state.layouts || typeof state.layouts !== "object") state.layouts = {};
   let layoutStateDirty = false;
+
+  // Snapshot lists for the detail view's Backups card, grouped per layout and
+  // sorted newest first. One directory read for all layouts; failures here must
+  // never break the scan, so a missing/unreadable backup dir just yields [].
+  const backupsByLayout = new Map();
+  for (const b of await listLayoutBackups(layouts.map((l) => l.name))) {
+    if (!backupsByLayout.has(b.layoutName)) backupsByLayout.set(b.layoutName, []);
+    backupsByLayout.get(b.layoutName).push(b);
+  }
+
   for (const lay of layouts) {
     const refs = collectLayoutRefs(lay.data);
     const modNames = [...new Set(refs.map((r) => r.mod))];
@@ -843,6 +853,7 @@ export async function scanAllMods(stateInput = null) {
       meta: lmeta && lmeta.source ? lmeta : null,
       hasUpdate: Boolean(lmeta?.source && lmeta.installedSha && lmeta.remoteSha && lmeta.remoteSha !== lmeta.installedSha),
       needsSync: Boolean(lmeta?.source && !lmeta.installedSha),
+      backups: backupsByLayout.get(lay.name) ?? [],
     });
   }
   if (layoutStateDirty) await saveState(state);
@@ -1866,6 +1877,17 @@ export async function deleteLayout(name, state, { deleteOrphanMods = true, clean
     throw new Error(`Could not delete ${target.filePath}: ${err?.message ?? err}`);
   }
 
+  // Snapshots of this layout are useless without it — remove them too.
+  try {
+    const dir = layoutBackupDir();
+    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+      if (entry.isDirectory() || !parseLayoutBackupFile(entry.name, [name])) continue;
+      await fs.unlink(joinPath(dir, entry.name)).catch(() => {});
+    }
+  } catch {
+    // No backup directory — nothing to clean.
+  }
+
   // Optionally remove orphaned mods (dirs + state), mirroring deleteMod's cleanup.
   const deletedMods = [];
   if (deleteOrphanMods) {
@@ -1950,6 +1972,223 @@ export async function linkLayoutSource(name, rawInput, state) {
   return { meta: state.layouts[name], needsSync: !alreadyUpToDate };
 }
 
+// ── Layout backup snapshots: backups/layouts/<name>[-corrupt]-<ts>.json ──
+// Sync and restore snapshot the live file before overwriting it. Retention
+// keeps only the newest LAYOUT_BACKUP_KEEP per layout; the UI can list,
+// restore, and delete individual snapshots.
+
+export const LAYOUT_BACKUP_KEEP = 3;
+
+function layoutBackupDir() {
+  return joinPath(backupsRoot(), "layouts");
+}
+
+async function ensureLayoutBackupDir() {
+  const dir = layoutBackupDir();
+  await fs.mkdir(dir, { recursive: true });
+  return dir;
+}
+
+// Resolves a backup file name to its owning layout via longest-prefix match
+// against known layout names, so hyphenated siblings ("tabs" vs "tabs-graph")
+// are never misattributed. The remainder after the prefix must be
+// "<ts>.json" or "corrupt-<ts>.json"; returns null when nothing matches.
+/**
+ * @param {string} fileName Backup file name, e.g. "demo-1730000000000.json".
+ * @param {string[]} [layoutNames] Known layout names to resolve ownership against.
+ * @returns {{ fileName: string, layoutName: string, ts: number, corrupt: boolean } | null}
+ */
+export function parseLayoutBackupFile(fileName, layoutNames = []) {
+  const name = String(fileName ?? "");
+  let owner = null;
+  for (const candidate of layoutNames) {
+    if (!candidate) continue;
+    const prefix = `${candidate}-`;
+    if (!name.startsWith(prefix)) continue;
+    if (owner && owner.length >= candidate.length) continue;
+    const rest = name.slice(prefix.length);
+    if (!/^(?:corrupt-)?\d+\.json$/.test(rest)) continue;
+    owner = candidate;
+  }
+  if (!owner) return null;
+  const rest = name.slice(owner.length + 1);
+  return {
+    fileName: name,
+    layoutName: owner,
+    ts: Number(rest.replace(/^corrupt-/, "").replace(/\.json$/, "")),
+    corrupt: rest.startsWith("corrupt-"),
+  };
+}
+
+/** @param {{ ts: number, fileName: string }} a @param {{ ts: number, fileName: string }} b */
+function compareBackupsNewestFirst(a, b) {
+  return b.ts - a.ts || (a.fileName < b.fileName ? 1 : -1);
+}
+
+// All parseable snapshots for the given layouts, newest first. Files that do
+// not resolve to a known layout (orphans) are skipped.
+/**
+ * @param {string[]} [layoutNames] Known layout names; unmatched files are skipped.
+ * @returns {Promise<Array<{ fileName: string, layoutName: string, ts: number, corrupt: boolean }>>}
+ */
+export async function listLayoutBackups(layoutNames = []) {
+  let entries;
+  try {
+    entries = await fs.readdir(layoutBackupDir(), { withFileTypes: true });
+  } catch {
+    return []; // No backup directory yet.
+  }
+  const out = [];
+  for (const entry of entries) {
+    if (entry.isDirectory()) continue;
+    const parsed = parseLayoutBackupFile(entry.name, layoutNames);
+    if (parsed) out.push(parsed);
+  }
+  out.sort(compareBackupsNewestFirst);
+  return out;
+}
+
+// Deletes all but the newest `keep` snapshots of one layout. Ownership is
+// resolved against every known layout so sibling backups are never touched.
+/**
+ * @param {string} layoutName Layout whose snapshots to prune.
+ * @param {number} [keep] Snapshots to keep (default LAYOUT_BACKUP_KEEP).
+ * @returns {Promise<number>} How many files were removed.
+ */
+export async function pruneLayoutBackups(layoutName, keep = LAYOUT_BACKUP_KEEP) {
+  const dir = layoutBackupDir();
+  let entries;
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  const names = new Set([layoutName]);
+  for (const lay of await readAllLayouts()) names.add(lay.name);
+  const mine = [];
+  for (const entry of entries) {
+    if (entry.isDirectory()) continue;
+    const parsed = parseLayoutBackupFile(entry.name, [...names]);
+    if (parsed && parsed.layoutName === layoutName) mine.push(parsed);
+  }
+  mine.sort(compareBackupsNewestFirst);
+  let removed = 0;
+  for (const stale of mine.slice(keep)) {
+    try {
+      await fs.unlink(joinPath(dir, stale.fileName));
+      removed += 1;
+    } catch {
+      // Already gone — nothing to do.
+    }
+  }
+  return removed;
+}
+
+/**
+ * @param {string} fileName Snapshot file name (must not contain path separators).
+ * @returns {Promise<boolean>}
+ */
+export async function deleteLayoutBackup(fileName) {
+  const name = String(fileName ?? "");
+  if (!name || name.includes("/") || name.includes("\\") || !name.endsWith(".json")) {
+    throw new Error(`Invalid backup file name: ${name}`);
+  }
+  try {
+    await fs.unlink(joinPath(layoutBackupDir(), name));
+  } catch (err) {
+    throw new Error(
+      `Could not delete backup "${name}" (${err instanceof Error ? err.message : String(err)}).`
+    );
+  }
+  return true;
+}
+
+// Restores a snapshot over the live layout file. The current file is snapshotted
+// first (so the restore itself can be undone), then retention is applied.
+/**
+ * @param {string} layoutName Layout to restore into.
+ * @param {string} fileName Snapshot file name, e.g. "demo-1730000000000.json".
+ * @param {{ layouts?: Record<string, any> }} state Modman state (mutated: tracking meta for the layout).
+ * @returns {Promise<{ name: string, restoredFrom: string }>}
+ */
+export async function restoreLayoutBackup(layoutName, fileName, state) {
+  const { shippedLayouts } = await readShippedRegistry();
+  if (shippedLayouts.has(layoutName)) {
+    throw new Error(`"${layoutName}" is a bundled Herdr layout.`);
+  }
+  const layouts = await readAllLayouts();
+  const layout = layouts.find((l) => l.name === layoutName);
+  if (!layout) throw new Error(`Layout not found: ${layoutName}`);
+
+  const entry = parseLayoutBackupFile(fileName, [layoutName]);
+  if (!entry) throw new Error(`"${fileName}" is not a backup of "${layoutName}".`);
+  if (entry.corrupt) {
+    throw new Error("Corrupted backups cannot be restored — delete it or open the folder to inspect.");
+  }
+  let text;
+  try {
+    text = await readTextFile(joinPath(layoutBackupDir(), fileName));
+  } catch {
+    text = null;
+  }
+  if (text == null) throw new Error(`Backup not found: ${fileName}`);
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("Backup is not valid JSON — cannot restore.");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Backup does not look like a layout — cannot restore.");
+  }
+
+  // Snapshot the current live file first so this restore can be undone.
+  const oldText = await readTextFile(layout.filePath).catch(() => null);
+  if (oldText != null) {
+    let oldParsed = null;
+    try {
+      oldParsed = JSON.parse(oldText);
+    } catch {
+      oldParsed = null;
+    }
+    const snapshotPath = joinPath(
+      layoutBackupDir(),
+      `${layoutName}${oldParsed !== null ? "" : "-corrupt"}-${Date.now()}.json`
+    );
+    try {
+      await ensureLayoutBackupDir();
+      if (oldParsed !== null) await writeJsonFile(snapshotPath, oldParsed);
+      else await fs.writeFile(snapshotPath, oldText);
+    } catch (err) {
+      throw new Error(
+        `Could not back up the current layout before restoring — aborting without changes (${err instanceof Error ? err.message : String(err)}).`
+      );
+    }
+  }
+
+  await fs.writeFile(layout.filePath, text.endsWith("\n") ? text : `${text}\n`);
+
+  // Tracking state: the restored version may not match any known commit, so
+  // clear installedSha (→ needsSync) and record where it came from.
+  if (!state.layouts || typeof state.layouts !== "object") state.layouts = {};
+  const meta = { ...(state.layouts[layoutName] ?? {}) };
+  delete meta.installedSha;
+  meta.lastRestoredAt = Date.now();
+  meta.restoredFrom = fileName;
+  meta.lastError = null;
+  state.layouts[layoutName] = meta;
+  await saveState(state);
+
+  await pruneLayoutBackups(layoutName).catch(() => {});
+
+  notify({
+    title: `Restored layout ${layoutName}`,
+    body: `From backup ${fileName}`,
+    level: "info",
+  });
+  return { name: layoutName, restoredFrom: fileName };
+}
+
 export async function syncLayoutSource(name, state) {
   const { shippedLayouts } = await readShippedRegistry();
   if (shippedLayouts.has(name)) {
@@ -2003,7 +2242,8 @@ export async function syncLayoutSource(name, state) {
     throw new Error("Downloaded content does not look like a layout — aborting without changes.");
   }
 
-  // Back up the current file, then replace it.
+  // Back up the current file, then replace it. Retention keeps only the newest
+  // LAYOUT_BACKUP_KEEP snapshots per layout.
   const oldText = await readTextFile(filePath).catch(() => null);
   if (oldText != null) {
     let oldParsed = null;
@@ -2013,16 +2253,17 @@ export async function syncLayoutSource(name, state) {
       oldParsed = null;
     }
     const backupPath = joinPath(
-      backupsRoot(),
-      "layouts",
+      layoutBackupDir(),
       `${name}${oldParsed !== null ? "" : "-corrupt"}-${Date.now()}.json`
     );
     try {
+      await ensureLayoutBackupDir();
       if (oldParsed !== null) await writeJsonFile(backupPath, oldParsed);
       else await fs.writeFile(backupPath, oldText);
     } catch (err) {
       throw new Error(`Could not back up the current layout before syncing — aborting without changes (${err instanceof Error ? err.message : String(err)}).`);
     }
+    await pruneLayoutBackups(name).catch(() => {});
   }
   await fs.writeFile(filePath, content.endsWith("\n") ? content : `${content}\n`);
 
@@ -2060,34 +2301,69 @@ export async function checkUpdatesForLayouts(layoutList, state, onProgress = nul
   const targets = (layoutList ?? []).filter((l) => !l.shipped && l.meta?.source);
   const results = { checked: 0, updatesFound: 0, errors: [] };
   if (!state.layouts || typeof state.layouts !== "object") state.layouts = {};
+  // Same worker-pool pattern as checkUpdatesForMods: checks are read-only
+  // network probes, so up to 4 run at once. Updates stay sequential.
+  const concurrency = 4;
+  let index = 0;
 
+  async function worker() {
+    while (index < targets.length) {
+      const current = targets[index++];
+      if (onProgress) onProgress(current.name, index, targets.length);
+      try {
+        const res = await checkRemoteUpdate(current.meta.source, current.meta.installedSha ?? null);
+        state.layouts[current.name] = {
+          ...state.layouts[current.name],
+          remoteSha: res.remoteSha,
+          remoteCommits: res.commits ?? [],
+          lastCheckedAt: Date.now(),
+          lastError: null,
+        };
+        results.checked += 1;
+        if (res.hasUpdate) results.updatesFound += 1;
+      } catch (err) {
+        const msg = String(err?.message ?? err);
+        state.layouts[current.name] = {
+          ...state.layouts[current.name],
+          lastCheckedAt: Date.now(),
+          lastError: msg,
+        };
+        results.errors.push({ name: current.name, error: msg });
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, worker));
+  if (results.checked > 0 || results.errors.length > 0) await saveState(state);
+  return results;
+}
+
+// Update All for layouts: sync every tracked layout that has an available
+// update or is missing its tracking baseline — the layout-side counterpart of
+// updateAllMods. Failures are collected per layout instead of aborting the run.
+/**
+ * @param {Array<{ name: string, shipped: boolean, meta?: { source?: unknown } | null, hasUpdate?: boolean, needsSync?: boolean }>} layoutList
+ * @param {{ layouts?: Record<string, any> }} state
+ * @param {?function(string, number, number): void} [onProgress] Called with (name, index, total) per target.
+ * @returns {Promise<{ total: number, synced: number, failed: Array<{ name: string, error: string }> }>}
+ */
+export async function syncAllLayoutsWithUpdates(layoutList, state, onProgress = null) {
+  const targets = (layoutList ?? []).filter(
+    (l) => !l.shipped && l.meta?.source && (l.hasUpdate || l.needsSync),
+  );
+  let synced = 0;
+  const failed = [];
   for (let i = 0; i < targets.length; i += 1) {
     const lay = targets[i];
     if (onProgress) onProgress(lay.name, i + 1, targets.length);
     try {
-      const res = await checkRemoteUpdate(lay.meta.source, lay.meta.installedSha ?? null);
-      state.layouts[lay.name] = {
-        ...state.layouts[lay.name],
-        remoteSha: res.remoteSha,
-        remoteCommits: res.commits ?? [],
-        lastCheckedAt: Date.now(),
-        lastError: null,
-      };
-      results.checked += 1;
-      if (res.hasUpdate) results.updatesFound += 1;
+      await syncLayoutSource(lay.name, state);
+      synced += 1;
     } catch (err) {
-      const msg = String(err?.message ?? err);
-      state.layouts[lay.name] = {
-        ...state.layouts[lay.name],
-        lastCheckedAt: Date.now(),
-        lastError: msg,
-      };
-      results.errors.push({ name: lay.name, error: msg });
+      failed.push({ name: lay.name, error: String(err?.message ?? err) });
     }
   }
-
-  if (results.checked > 0 || results.errors.length > 0) await saveState(state);
-  return results;
+  return { total: targets.length, synced, failed };
 }
 
 export async function installLayoutFromSource(rawInput, state, { chosenSubpath = null } = {}) {

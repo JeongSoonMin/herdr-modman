@@ -4,6 +4,7 @@ import { checking, closeOverlay, props, theme } from "herdr";
 import { defaultState, parentDir, saveState } from "./store.js";
 import { discoverCommunityMods } from "./sources.js";
 import {
+  LAYOUT_BACKUP_KEEP,
   addModToCurrentLayout,
   adoptDetectedGit,
   checkModHealth,
@@ -11,6 +12,7 @@ import {
   checkUpdatesForMods,
   cleanupTmpDir,
   deleteLayout,
+  deleteLayoutBackup,
   deleteMod,
   enableMod,
   getAgentSyncStatus,
@@ -20,11 +22,13 @@ import {
   linkModSource,
   openFolderInOS,
   removeModFromCurrentLayout,
+  restoreLayoutBackup,
   rollbackMod,
   scanAllMods,
   setAgentSync,
   setAutoCheck,
   shouldAutoCheck,
+  syncAllLayoutsWithUpdates,
   syncLayoutSource,
   unlinkLayoutSource,
   unlinkModSource,
@@ -64,8 +68,7 @@ export default class Modman extends View {
     this.selectedName = null;
     this.filterTab = "installed";
     this.searchQuery = "";
-    this.installMode = false;
-    this.installKind = "mod"; // install view target: "mod" | "layout"
+    this.installKind = "mod"; // install tab target: "mod" | "layout"
     this.installUrl = "";
     this.installMergeKeys = true;
     this.installCandidates = null;
@@ -84,6 +87,7 @@ export default class Modman extends View {
     this.selectedLayoutName = null;
     this.confirmDeleteLayout = null; // { name, deleteOrphans, cleanKeys } | null
     this.pendingForceUpdate = null;
+    this.pendingBackupDelete = null; // { layoutName, fileName } | null — inline confirm for deleting a layout backup snapshot
     this.actionMenuOpen = false;
     this.layoutMenuOpen = false; // ⋯ action menu in the layout detail header
     this.lastCheckByMod = {};
@@ -138,8 +142,10 @@ export default class Modman extends View {
       if (shouldAutoCheck(this.state, this.mods, undefined, this.layouts)) {
         this.busyLabel = "Auto-checking updates…";
         cx.notify();
-        const res = await checkUpdatesForMods(this.mods, this.state);
-        const resLay = await checkUpdatesForLayouts(this.layouts, this.state);
+        const [res, resLay] = await Promise.all([
+          checkUpdatesForMods(this.mods, this.state),
+          checkUpdatesForLayouts(this.layouts, this.state),
+        ]);
         this.state.settings.lastAutoCheckAt = Date.now();
         await saveState(this.state);
         await this.reload();
@@ -230,19 +236,28 @@ export default class Modman extends View {
       if (m.hasUpdate && m.enabled) updates += 1;
       if (m.inActiveLayout) inLayout += 1;
     }
+    // Tracked layouts with an available update or a missing baseline are part
+    // of "Update All" too, so they count toward the same badge.
+    for (const l of this.layouts) {
+      if (!l.shipped && l.meta?.source && (l.hasUpdate || l.needsSync)) updates += 1;
+    }
     return { installed, updates, disabled, inLayout, layouts: this.layouts.length };
   }
 
   onCheckAllUpdates(cx) {
     this.runTask(cx, "Checking updates…", async (cx) => {
-      const res = await checkUpdatesForMods(this.mods, this.state, (name, i, total) => {
-        this.busyLabel = `Checking ${name} (${i}/${total})…`;
-        cx.notify();
-      });
-      const resLay = await checkUpdatesForLayouts(this.layouts, this.state, (name, i, total) => {
-        this.busyLabel = `Checking layout ${name} (${i}/${total})…`;
-        cx.notify();
-      });
+      // Mods and layouts are probed concurrently; each side keeps its own
+      // worker pool. Updates (Update All) remain sequential by design.
+      const [res, resLay] = await Promise.all([
+        checkUpdatesForMods(this.mods, this.state, (name, i, total) => {
+          this.busyLabel = `Checking ${name} (${i}/${total})…`;
+          cx.notify();
+        }),
+        checkUpdatesForLayouts(this.layouts, this.state, (name, i, total) => {
+          this.busyLabel = `Checking layout ${name} (${i}/${total})…`;
+          cx.notify();
+        }),
+      ]);
       await this.reload();
       const errors = res.errors.length + resLay.errors.length;
       this.statusMessage = {
@@ -254,21 +269,31 @@ export default class Modman extends View {
   }
 
   onUpdateAll(cx) {
-    this.runTask(cx, "Updating mods…", async (cx) => {
+    this.runTask(cx, "Updating…", async (cx) => {
       const res = await updateAllMods(this.mods, this.state, (name, i, total) => {
         this.busyLabel = `Updating ${name} (${i}/${total})…`;
         cx.notify();
       });
+      // Layouts are part of "update all" too: tracked layouts with an available
+      // update or a missing baseline get synced in the same pass.
+      const layRes = await syncAllLayoutsWithUpdates(this.layouts, this.state, (name, i, total) => {
+        this.busyLabel = `Syncing layout ${name} (${i}/${total})…`;
+        cx.notify();
+      });
       await this.reload();
       const parts = [`Updated ${res.updated.length}`];
+      if (layRes.total > 0) {
+        parts.push(`synced ${layRes.synced}/${layRes.total} layout${layRes.total === 1 ? "" : "s"}`);
+      }
       if (res.skippedModified.length > 0) {
         parts.push(`skipped ${res.skippedModified.length} modified (${res.skippedModified.map((s) => s.name).join(", ")})`);
       }
-      if (res.failed.length > 0) {
-        parts.push(`${res.failed.length} failed`);
+      const failCount = res.failed.length + layRes.failed.length;
+      if (failCount > 0) {
+        parts.push(`${failCount} failed`);
       }
       this.statusMessage = {
-        level: res.failed.length > 0 || res.skippedModified.length > 0 ? "warning" : "success",
+        level: failCount > 0 || res.skippedModified.length > 0 ? "warning" : "success",
         text: parts.join(" · "),
       };
     });
@@ -468,6 +493,84 @@ export default class Modman extends View {
     });
   }
 
+  onRestoreLayoutBackup(cx, layout, backup) {
+    this.runTask(cx, `Restoring ${layout.name}…`, async (cx) => {
+      await restoreLayoutBackup(layout.name, backup.fileName, this.state);
+      this.pendingBackupDelete = null;
+      await this.reload();
+      this.statusMessage = {
+        level: "success",
+        text: `Restored "${layout.name}" from ${backup.fileName}. The previous file was backed up.`,
+      };
+    });
+  }
+
+  onDeleteLayoutBackup(cx, layout, backup) {
+    this.runTask(cx, "Deleting backup…", async (cx) => {
+      await deleteLayoutBackup(backup.fileName);
+      this.pendingBackupDelete = null;
+      await this.reload();
+      this.statusMessage = { level: "info", text: `Deleted backup ${backup.fileName}.` };
+    });
+  }
+
+  renderBackupRow(t, layout, backup) {
+    const pending =
+      this.pendingBackupDelete?.layoutName === layout.name &&
+      this.pendingBackupDelete?.fileName === backup.fileName;
+    const when = new Date(backup.ts);
+    const label = Number.isNaN(when.getTime())
+      ? String(backup.fileName)
+      : `${when.toLocaleDateString()} · ${when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+    const controls = pending
+      ? [
+          div().text_size(11).text_color(t.muted).child("Delete this backup?"),
+          this.btn(t, `mm-lay-bk-cancel-${backup.fileName}`, "Cancel", (_e, cx) => {
+            this.pendingBackupDelete = null;
+            cx.notify();
+          }),
+          this.btn(
+            t,
+            `mm-lay-bk-confirm-${backup.fileName}`,
+            "Delete",
+            (_e, cx) => this.onDeleteLayoutBackup(cx, layout, backup),
+            { danger: true, disabled: this.busy }
+          ),
+        ]
+      : [
+          backup.corrupt
+            ? null
+            : this.btn(
+                t,
+                `mm-lay-bk-restore-${backup.fileName}`,
+                "Restore",
+                (_e, cx) => this.onRestoreLayoutBackup(cx, layout, backup),
+                {
+                  disabled: this.busy,
+                  tooltip: "Replace the live layout file with this snapshot (the current file is backed up first)",
+                }
+              ),
+          this.btn(
+            t,
+            `mm-lay-bk-delete-${backup.fileName}`,
+            "Delete",
+            (_e, cx) => {
+              this.pendingBackupDelete = { layoutName: layout.name, fileName: backup.fileName };
+              cx.notify();
+            },
+            { disabled: this.busy }
+          ),
+        ].filter(Boolean);
+    return h_flex()
+      .id(`mm-lay-backup-${backup.fileName}`)
+      .gap(8)
+      .items_center()
+      .child(div().flex_none().text_size(11).text_color(t.muted).child(label))
+      .when(backup.corrupt, (el) => el.child(this.badge(t, "Corrupt", t.ansi3 ?? t.done)))
+      .child(div().flex_1().min_w(0))
+      .children(controls);
+  }
+
   onInstall(cx, rawOverride = null, chosenSubpath = null) {
     const raw = (rawOverride ?? this.installUrl).trim();
     if (!raw) return;
@@ -487,7 +590,6 @@ export default class Modman extends View {
       this.installCandidates = null;
       this.installUrl = "";
       this.installInput.set_value("");
-      this.installMode = false;
       this.filterTab = "installed";
       await this.reload();
       this.selectedName = res.name;
@@ -519,7 +621,6 @@ export default class Modman extends View {
       this.installCandidates = null;
       this.installUrl = "";
       this.installInput.set_value("");
-      this.installMode = false;
       this.filterTab = "layouts";
       await this.reload();
       this.selectedLayoutName = res.name;
@@ -655,40 +756,24 @@ export default class Modman extends View {
         h_flex()
           .gap(6)
           .items_center()
-          .when(!this.installMode, (el) =>
-            el.child(
-              this.btn(t, "mm-check-all", "Check Updates", (_e, cx) => this.onCheckAllUpdates(cx), {
-                disabled: this.busy,
-                tooltip: "Check tracked repositories for new commits",
-              })
-            )
+          .child(
+            this.btn(t, "mm-check-all", "Check Updates", (_e, cx) => this.onCheckAllUpdates(cx), {
+              disabled: this.busy,
+              tooltip: "Check tracked repositories for new commits",
+            })
           )
-          .when(!this.installMode, (el) =>
-            el.child(
-              this.btn(
-                t,
-                "mm-update-all",
-                counts.updates > 0 ? `Update All (${counts.updates})` : "Update All",
-                (_e, cx) => this.onUpdateAll(cx),
-                {
-                  primary: counts.updates > 0,
-                  disabled: this.busy || counts.updates === 0,
-                  tooltip: "Update all enabled mods that have upstream changes",
-                }
-              )
+          .child(
+            this.btn(
+              t,
+              "mm-update-all",
+              counts.updates > 0 ? `Update All (${counts.updates})` : "Update All",
+              (_e, cx) => this.onUpdateAll(cx),
+              {
+                primary: counts.updates > 0,
+                disabled: this.busy || counts.updates === 0,
+                tooltip: "Update all enabled mods with upstream changes and sync tracked layouts",
+              }
             )
-          )
-          .when(
-            this.installMode,
-            (el) =>
-              el.child(
-                this.btn(t, "mm-toggle-install", "Back", (_e, cx) => {
-                  this.installMode = false;
-                  this.installCandidates = null;
-                  this.actionMenuOpen = false;
-                  cx.notify();
-                }, {})
-              )
           )
           .when(Boolean(overlayId), (el) =>
             el.child(
@@ -714,6 +799,7 @@ export default class Modman extends View {
     const tabs = [
       { id: "installed", label: `Mods (${counts.installed})` },
       { id: "layouts", label: `Layouts (${counts.layouts})` },
+      { id: "install", label: "+ Install" },
     ];
     return h_flex()
       .h(40)
@@ -748,7 +834,10 @@ export default class Modman extends View {
                   this.actionMenuOpen = false;
                   this.layoutMenuOpen = false;
                   this.confirmDeleteLayout = null;
-                  if (tab.id === "layouts") {
+                  if (tab.id === "install") {
+                    this.installCandidates = null;
+                    this.installInput.focus();
+                  } else if (tab.id === "layouts") {
                     const visibleLayouts = this.filteredLayouts();
                     if (!visibleLayouts.some((l) => l.name === this.selectedLayoutName)) {
                       this.selectedLayoutName = visibleLayouts[0]?.name ?? null;
@@ -769,28 +858,6 @@ export default class Modman extends View {
         h_flex()
           .gap(6)
           .items_center()
-          .child(
-            h_flex()
-              .id("mm-toggle-install")
-              .h(24)
-              .px(9)
-              .items_center()
-              .rounded(6)
-              .text_size(11.5)
-              .font_medium()
-              .cursor_pointer()
-              .bg(t.popover)
-              .text_color(t.accent)
-              .hover((s) => s.bg(t.hover).text_color(t.foreground))
-              .on_click((_e, cx) => {
-                this.installMode = true;
-                this.installCandidates = null;
-                this.actionMenuOpen = false;
-                this.installInput.focus();
-                cx.notify();
-              })
-              .child("+ Install")
-          )
           .child(
             Input.new(this.searchInput)
               .w(240)
@@ -1326,6 +1393,24 @@ export default class Modman extends View {
           ])
         );
       }
+    }
+
+    // Layout backup snapshots (taken by sync/restore) — list, restore, delete.
+    const backups = Array.isArray(layout.backups) ? layout.backups : [];
+    if (!layout.shipped && backups.length > 0) {
+      cards.push(
+        this.renderSectionCard(
+          t,
+          "Backups",
+          [
+            div()
+              .text_size(10.5)
+              .text_color(t.dim)
+              .child(`Snapshots taken before each sync or restore · keeping the ${LAYOUT_BACKUP_KEEP} most recent`),
+            ...backups.map((b) => this.renderBackupRow(t, layout, b)),
+          ].filter(Boolean)
+        )
+      );
     }
 
     cards.push(
@@ -2486,9 +2571,10 @@ export default class Modman extends View {
           if (this.actionMenuOpen) this.actionMenuOpen = false;
           else if (this.layoutMenuOpen) this.layoutMenuOpen = false;
           else if (this.confirmDeleteLayout) this.confirmDeleteLayout = null;
+          else if (this.pendingBackupDelete) this.pendingBackupDelete = null;
           else if (this.confirmDelete) this.confirmDelete = null;
           else if (this.pendingForceUpdate) this.pendingForceUpdate = null;
-          else if (this.installMode) this.installMode = false;
+          else if (this.filterTab === "install") { this.filterTab = "installed"; this.installCandidates = null; }
           else closeOverlay(props()?.overlay);
           cx.notify();
           cx.stop_propagation();
@@ -2499,9 +2585,9 @@ export default class Modman extends View {
       .bg(t.popover)
       .text_color(t.foreground)
       .child(this.renderHeader(t, counts))
-      .when(!this.installMode, (el) => el.child(this.renderFilterBar(t, counts)))
+      .child(this.renderFilterBar(t, counts))
       .child(
-        this.installMode
+        this.filterTab === "install"
           ? this.renderInstallView(t)
           : this.filterTab === "layouts"
             ? h_flex()

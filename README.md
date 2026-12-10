@@ -8,9 +8,9 @@ Manage all installed Herdr mods and layouts from a single `840×600` overlay wit
 
 ## Features
 
-- **Mods Overview:** Lists user mods and disabled mods with status badges (`Update`, `Sync`, `Modified`, `Disabled`, `Symlink`), search, filter tabs (`Mods`, `Layouts`) with a `+ Install` entry in the tab bar, and an `Open Folder` shortcut.
-- **Layout Management:** The `Layouts` tab lists every personal layout with its upstream status; install layouts from GitHub / `herdr.dev/layouts` repositories (single files or the monorepo `layouts/` convention) via the install view's `Mod` / `Layout` switch, refresh a linked layout with one-click `Sync Latest`, discover community layouts tagged `herdr-layout`, remove a mod from the current layout without uninstalling it, and delete layouts safely — deleting the active layout is blocked.
-- **Update All & Individual Update:** Checks linked GitHub / `herdr.dev/mods` repositories (with subpath-aware checking for monorepos and a `git`-less GitHub REST API fallback), auto-checks on startup with a toggleable 1-hour cooldown, previews incoming commit summaries, and updates either a single mod (`Update` / `Sync Latest` / `Reinstall`) or only the enabled mods that actually have updates (`Update All`).
+- **Mods Overview:** Lists user mods and disabled mods with status badges (`Update`, `Sync`, `Modified`, `Disabled`, `Symlink`), search, filter tabs (`Mods`, `Layouts`, `+ Install`) in the tab bar, and an `Open Folder` shortcut.
+- **Layout Management:** The `Layouts` tab lists every personal layout with its upstream status; install layouts from GitHub / `herdr.dev/layouts` repositories (single files or the monorepo `layouts/` convention) via the `+ Install` tab's `Mod` / `Layout` switch, refresh a linked layout with one-click `Sync Latest`, discover community layouts tagged `herdr-layout`, remove a mod from the current layout without uninstalling it, and delete layouts safely — deleting the active layout is blocked. Every sync snapshots the previous layout JSON; the detail view's **Backups** card lists those snapshots (newest first) with one-click **Restore** (the file you're replacing is snapshotted too) and inline-confirm **Delete**. Only the 3 most recent snapshots per layout are kept — older ones are pruned automatically, and deleting a layout removes its snapshots as well.
+- **Update All & Individual Update:** Checks linked GitHub / `herdr.dev/mods` repositories (with subpath-aware checking for monorepos and a `git`-less GitHub REST API fallback), auto-checks on startup with a toggleable 1-hour cooldown, previews incoming commit summaries, and updates either a single mod (`Update` / `Sync Latest` / `Reinstall`) or everything that actually has updates in one pass — the enabled mods **and** every tracked layout with an available update or missing baseline (`Update All`).
 - **Safe Updates, Verification & Rollback:**
   - Computes SHA-256 file hashes to detect local edits before overwriting (`Force Update` option if you want to overwrite anyway).
   - Backs up the previous version before updating and automatically runs `herdr-app check`—if validation fails, it rolls back automatically.
@@ -55,7 +55,7 @@ All metadata, disabled mod archives, and update backups live inside Herdr's stan
 - `~/.config/herdr-app/data/modman/state.json` — mod and layout source links, commit SHAs, file hashes, stashed layout/key references
 - `~/.config/herdr-app/data/modman/disabled/<name>/` — disabled mods
 - `~/.config/herdr-app/data/modman/backups/<name>/` — previous version snapshot created before updates
-- `~/.config/herdr-app/data/modman/backups/layouts/` — previous version snapshot of a layout JSON taken before syncing it from upstream
+- `~/.config/herdr-app/data/modman/backups/layouts/` — previous version snapshot of a layout JSON taken before syncing or restoring it from upstream; only the 3 most recent per layout are kept (restorable/deletable from the layout detail view)
 
 ## Publishing to Herdr Gallery
 
