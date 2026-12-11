@@ -1,5 +1,5 @@
 import * as fs from "fs/promises";
-import { appHome, exec, home, notify, readTextFile, shared } from "herdr";
+import { appHome, exec, home, notify, readTextFile, run, shared } from "herdr";
 import {
   atomicSwapDir,
   backupsRoot,
@@ -171,6 +171,15 @@ export function currentSharedLayoutName() {
     // shared() is unavailable outside the running app — treat as unknown.
   }
   return null;
+}
+
+// Switching the shown layout is an app command (`layout.switch {name}`); mods
+// dispatch it with run(), which is fire-and-forget (returns null, Herdr toasts
+// on failure). Wrapped here so main.js stays UI-only and the call is testable.
+export function switchActiveLayout(name) {
+  const trimmed = typeof name === "string" ? name.trim() : "";
+  if (!trimmed) throw new Error("switchActiveLayout: a layout name is required");
+  run("layout.switch", { name: trimmed });
 }
 
 function findNodeById(node, id) {

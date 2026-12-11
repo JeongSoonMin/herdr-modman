@@ -45,3 +45,11 @@ export function window() {
 export const home = appHome;
 export const notify = () => {};
 export const shared = {};
+
+// Records run(command, args) dispatches so tests can assert on them. The real
+// runtime's run() is fire-and-forget and returns null.
+export const runCalls = [];
+export function run(name, args) {
+  runCalls.push({ name, args });
+  return null;
+}

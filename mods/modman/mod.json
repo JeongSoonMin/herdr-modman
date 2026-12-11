@@ -9,7 +9,7 @@
       "title": "Manage Mods (Modman)",
       "command": "mod.open",
       "args": { "name": "modman" },
-      "words": "modman mods plugins extensions update enable disable delete install"
+      "words": "modman mods plugins extensions keys keybindings update enable disable delete install switch layouts"
     }
   ]
 }

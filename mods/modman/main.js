@@ -2,6 +2,20 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, Popover } from "gpui-base";
 import { checking, closeOverlay, props, theme } from "herdr";
 import { defaultState, parentDir, saveState } from "./store.js";
+import {
+  applyRemoveBinding,
+  applyUpsertBinding,
+  findBinding,
+  findChordConflicts,
+  keysPath,
+  parseActionInput,
+  parseChordInput,
+  parseSectionInput,
+  readKeysError,
+  readKeysFile,
+  restoreKeysRaw,
+  writeKeysFile,
+} from "./keys.js";
 import { discoverCommunityMods } from "./sources.js";
 import {
   LAYOUT_BACKUP_KEEP,
@@ -28,6 +42,7 @@ import {
   setAgentSync,
   setAutoCheck,
   shouldAutoCheck,
+  switchActiveLayout,
   syncAllLayoutsWithUpdates,
   syncLayoutSource,
   unlinkLayoutSource,
@@ -58,6 +73,21 @@ function formatKeyAction(action) {
   return String(action ?? "");
 }
 
+// Mirrors keys.js's private MODIFIER_TOKENS — used to ignore modifier-only
+// presses while the key field captures real chords from the keyboard.
+const CHORD_MODIFIER_TOKENS = new Set(["cmd", "ctrl", "control", "alt", "option", "shift"]);
+
+// keys.json can be corrupt or mid-edit by hand; the mod detail shows the error
+// instead of crashing, and never overwrites a file it could not parse.
+async function loadKeysSafely() {
+  try {
+    const res = await readKeysFile();
+    return { data: res.data, error: null };
+  } catch (err) {
+    return { data: {}, error: String(err?.message ?? err) };
+  }
+}
+
 export default class Modman extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
@@ -67,7 +97,6 @@ export default class Modman extends View {
     this.mods = [];
     this.selectedName = null;
     this.filterTab = "installed";
-    this.searchQuery = "";
     this.installKind = "mod"; // install tab target: "mod" | "layout"
     this.installUrl = "";
     this.installMergeKeys = true;
@@ -92,33 +121,20 @@ export default class Modman extends View {
     this.layoutMenuOpen = false; // ⋯ action menu in the layout detail header
     this.lastCheckByMod = {};
 
-    this.searchInput = InputState.new({ placeholder: "Search mods, repos, layouts..." });
-    this.searchInput.on("change", (_e, cx) => {
-      this.searchQuery = this.searchInput.value();
-      cx.notify();
-    });
-    this.searchInput.on("focus", (_e, cx) => { this.focusedInput = "search"; cx.notify(); });
-    this.searchInput.on("blur", (_e, cx) => { if (this.focusedInput === "search") this.focusedInput = null; cx.notify(); });
+    // Keybindings (keys.json) — managed from each mod's detail view.
+    this.keysData = {};
+    this.keysLoadError = null; // keys.json unreadable/corrupt — surfaced in the mod detail
+    this.keyFormMod = null; // mod name whose detail shows the add/edit form
+    this.keyFormMode = "view"; // "view" | "add" | "edit"
+    this.editingKey = null; // original { section, chord } while editing (move detection)
+    this.keyFormError = null;
+    this.confirmDeleteKey = null; // { section, chord } — inline confirm for removing a binding
 
-    this.installInput = InputState.new({ placeholder: "owner/repo, github.com/..., or herdr.dev/mods/..." });
-    this.installInput.on("change", (_e, cx) => {
-      this.installUrl = this.installInput.value();
-      cx.notify();
-    });
-    this.installInput.on("submit", (_e, cx) => this.onInstall(cx));
-    this.installInput.on("focus", (_e, cx) => { this.focusedInput = "install"; cx.notify(); });
-    this.installInput.on("blur", (_e, cx) => { if (this.focusedInput === "install") this.focusedInput = null; cx.notify(); });
+    // Install/discover inputs are rebuilt when the Mod/Layout kind switches —
+    // their placeholders depend on it and InputState fixes one at creation.
+    this.wireInstallInputs();
 
-    this.discoverInput = InputState.new({ placeholder: "Filter topic:herdr-mod repositories..." });
-    this.discoverInput.on("change", (_e, cx) => {
-      this.discoverQuery = this.discoverInput.value();
-      cx.notify();
-    });
-    this.discoverInput.on("submit", (_e, cx) => this.onDiscover(cx));
-    this.discoverInput.on("focus", (_e, cx) => { this.focusedInput = "discover"; cx.notify(); });
-    this.discoverInput.on("blur", (_e, cx) => { if (this.focusedInput === "discover") this.focusedInput = null; cx.notify(); });
-
-    this.linkInput = InputState.new({ placeholder: "owner/repo, github.com/..., or herdr.dev/mods/..." });
+    this.linkInput = InputState.new({ placeholder: "owner/repo, github.com/..., or herdr.dev/layouts/..." });
     this.linkInput.on("change", (_e, cx) => {
       this.linkUrl = this.linkInput.value();
       cx.notify();
@@ -133,6 +149,27 @@ export default class Modman extends View {
     });
     this.layoutLinkInput.on("focus", (_e, cx) => { this.focusedInput = "layout-link"; cx.notify(); });
     this.layoutLinkInput.on("blur", (_e, cx) => { if (this.focusedInput === "layout-link") this.focusedInput = null; cx.notify(); });
+
+    this.keySectionRaw = "";
+    this.keyChordRaw = "";
+    this.keyActionRaw = "";
+    this.keySectionInput = InputState.new({ placeholder: "global · terminal · layout:<name> · mod:<name>" });
+    this.keySectionInput.on("change", (_e, cx) => { this.keySectionRaw = this.keySectionInput.value(); cx.notify(); });
+    this.keySectionInput.on("submit", (_e, cx) => this.onSaveKey(cx));
+    this.keySectionInput.on("focus", (_e, cx) => { this.focusedInput = "key-section"; cx.notify(); });
+    this.keySectionInput.on("blur", (_e, cx) => { if (this.focusedInput === "key-section") this.focusedInput = null; cx.notify(); });
+
+    this.keyChordInput = InputState.new({ placeholder: "cmd-shift-k" });
+    this.keyChordInput.on("change", (_e, cx) => { this.keyChordRaw = this.keyChordInput.value(); cx.notify(); });
+    this.keyChordInput.on("submit", (_e, cx) => this.onSaveKey(cx));
+    this.keyChordInput.on("focus", (_e, cx) => { this.focusedInput = "key-chord"; cx.notify(); });
+    this.keyChordInput.on("blur", (_e, cx) => { if (this.focusedInput === "key-chord") this.focusedInput = null; cx.notify(); });
+
+    this.keyActionInput = InputState.new({ placeholder: 'mod.open:modman · send:text · {"command": …}' });
+    this.keyActionInput.on("change", (_e, cx) => { this.keyActionRaw = this.keyActionInput.value(); cx.notify(); });
+    this.keyActionInput.on("submit", (_e, cx) => this.onSaveKey(cx));
+    this.keyActionInput.on("focus", (_e, cx) => { this.focusedInput = "key-action"; cx.notify(); });
+    this.keyActionInput.on("blur", (_e, cx) => { if (this.focusedInput === "key-action") this.focusedInput = null; cx.notify(); });
 
     if (checking()) return;
 
@@ -160,17 +197,19 @@ export default class Modman extends View {
   }
 
   async close() {
-    for (const inp of [this.searchInput, this.installInput, this.discoverInput, this.linkInput, this.layoutLinkInput]) {
-      try { inp?.release(); } catch {}
+    for (const inp of [this.installInput, this.discoverInput, this.linkInput, this.layoutLinkInput, this.keySectionInput, this.keyChordInput, this.keyActionInput]) {
+      try { inp?.release(); } catch { }
     }
   }
 
   async reload() {
-    const [res, agentSync] = await Promise.all([scanAllMods(), getAgentSyncStatus()]);
+    const [res, agentSync, keys] = await Promise.all([scanAllMods(), getAgentSyncStatus(), loadKeysSafely()]);
     this.mods = res.mods;
     this.state = res.state;
     this.layouts = res.layouts ?? [];
     this.agentSyncEnabled = agentSync;
+    this.keysData = keys.data;
+    this.keysLoadError = keys.error;
     if (this.filterTab === "layouts") {
       const visibleLayouts = this.filteredLayouts();
       if (!visibleLayouts.some((l) => l.name === this.selectedLayoutName)) {
@@ -206,22 +245,11 @@ export default class Modman extends View {
   }
 
   filteredMods() {
-    const q = this.searchQuery.trim().toLowerCase();
-    return this.mods.filter((m) => {
-      if (this.filterTab === "installed" && m.shipped) return false;
-      if (!q) return true;
-      const repo = m.meta?.source ? `${m.meta.source.owner ?? ""}/${m.meta.source.repo ?? ""}` : "";
-      const lays = m.references.layouts.map((l) => l.layout).join(" ");
-      return `${m.name} ${repo} ${lays}`.toLowerCase().includes(q);
-    });
+    return this.mods.filter((m) => !(this.filterTab === "installed" && m.shipped));
   }
 
   filteredLayouts() {
-    const q = this.searchQuery.trim().toLowerCase();
-    return this.layouts.filter((l) => {
-      if (!q) return true;
-      return `${l.name} ${(l.mods ?? []).join(" ")}`.toLowerCase().includes(q);
-    });
+    return this.layouts;
   }
 
   counts() {
@@ -430,9 +458,9 @@ export default class Modman extends View {
       await this.reload();
       this.statusMessage = res.needsSync
         ? {
-            level: "info",
-            text: `Linked "${mod.name}" — click "Sync Latest" to align with upstream (${shortSha(res.meta?.remoteSha)}).`,
-          }
+          level: "info",
+          text: `Linked "${mod.name}" — click "Sync Latest" to align with upstream (${shortSha(res.meta?.remoteSha)}).`,
+        }
         : { level: "success", text: `Linked "${mod.name}" to ${raw}.` };
     });
   }
@@ -455,9 +483,9 @@ export default class Modman extends View {
       await this.reload();
       this.statusMessage = res.needsSync
         ? {
-            level: "info",
-            text: `Linked layout "${layout.name}" — click "Sync Latest" to align with upstream${res.meta?.remoteSha ? ` (${shortSha(res.meta.remoteSha)})` : ""}.`,
-          }
+          level: "info",
+          text: `Linked layout "${layout.name}" — click "Sync Latest" to align with upstream${res.meta?.remoteSha ? ` (${shortSha(res.meta.remoteSha)})` : ""}.`,
+        }
         : { level: "success", text: `Linked layout "${layout.name}" to ${raw} — already up to date.` };
     });
   }
@@ -524,43 +552,43 @@ export default class Modman extends View {
       : `${when.toLocaleDateString()} · ${when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
     const controls = pending
       ? [
-          div().text_size(11).text_color(t.muted).child("Delete this backup?"),
-          this.btn(t, `mm-lay-bk-cancel-${backup.fileName}`, "Cancel", (_e, cx) => {
-            this.pendingBackupDelete = null;
-            cx.notify();
-          }),
-          this.btn(
-            t,
-            `mm-lay-bk-confirm-${backup.fileName}`,
-            "Delete",
-            (_e, cx) => this.onDeleteLayoutBackup(cx, layout, backup),
-            { danger: true, disabled: this.busy }
-          ),
-        ]
+        div().text_size(11).text_color(t.muted).child("Delete this backup?"),
+        this.btn(t, `mm-lay-bk-cancel-${backup.fileName}`, "Cancel", (_e, cx) => {
+          this.pendingBackupDelete = null;
+          cx.notify();
+        }),
+        this.btn(
+          t,
+          `mm-lay-bk-confirm-${backup.fileName}`,
+          "Delete",
+          (_e, cx) => this.onDeleteLayoutBackup(cx, layout, backup),
+          { danger: true, disabled: this.busy }
+        ),
+      ]
       : [
-          backup.corrupt
-            ? null
-            : this.btn(
-                t,
-                `mm-lay-bk-restore-${backup.fileName}`,
-                "Restore",
-                (_e, cx) => this.onRestoreLayoutBackup(cx, layout, backup),
-                {
-                  disabled: this.busy,
-                  tooltip: "Replace the live layout file with this snapshot (the current file is backed up first)",
-                }
-              ),
-          this.btn(
+        backup.corrupt
+          ? null
+          : this.btn(
             t,
-            `mm-lay-bk-delete-${backup.fileName}`,
-            "Delete",
-            (_e, cx) => {
-              this.pendingBackupDelete = { layoutName: layout.name, fileName: backup.fileName };
-              cx.notify();
-            },
-            { disabled: this.busy }
+            `mm-lay-bk-restore-${backup.fileName}`,
+            "Restore",
+            (_e, cx) => this.onRestoreLayoutBackup(cx, layout, backup),
+            {
+              disabled: this.busy,
+              tooltip: "Replace the live layout file with this snapshot (the current file is backed up first)",
+            }
           ),
-        ].filter(Boolean);
+        this.btn(
+          t,
+          `mm-lay-bk-delete-${backup.fileName}`,
+          "Delete",
+          (_e, cx) => {
+            this.pendingBackupDelete = { layoutName: layout.name, fileName: backup.fileName };
+            cx.notify();
+          },
+          { disabled: this.busy }
+        ),
+      ].filter(Boolean);
     return h_flex()
       .id(`mm-lay-backup-${backup.fileName}`)
       .gap(8)
@@ -795,6 +823,301 @@ export default class Modman extends View {
       );
   }
 
+  // ---- Keybindings (keys.json) -------------------------------------------
+
+  /**
+   * Read keys.json fresh, apply a pure mutation, write it back atomically and
+   * verify Herdr accepted it. Herdr re-reads the file live and writes keys.error
+   * when it rejects one; on rejection the previous content is restored exactly.
+   * `mutate` may throw a user-facing Error (conflict / missing binding).
+   */
+  async mutateKeysFile(cx, mutate) {
+    const fresh = await readKeysFile(); // throws on a corrupt file — never overwrite blindly
+    const errorBefore = await readKeysError();
+    const outcome = mutate(fresh.data);
+    await writeKeysFile(outcome.data);
+    await cx.sleep(600); // let Herdr's live watcher re-read keys.json
+    const errorAfter = await readKeysError();
+    if (errorAfter !== null && errorAfter !== errorBefore) {
+      await restoreKeysRaw(fresh.raw); // put back exactly what was there before
+      throw new Error(`Herdr rejected the change and restored the previous keys.json: ${String(errorAfter).trim()}`);
+    }
+    return outcome;
+  }
+
+  onAddKey(cx, modName = null) {
+    this.keyFormMode = "add";
+    this.keyFormMod = modName;
+    this.editingKey = null;
+    this.keyFormError = null;
+    this.confirmDeleteKey = null;
+    // New bindings default to the layout currently showing — a scoped key is
+    // usually meant for the workspace you're in — falling back to the mod's
+    // own section when no active layout is known.
+    const activeLayout = this.layouts.find((l) => l.isActive);
+    const defaultSection = activeLayout ? `layout:${activeLayout.name}` : modName ? `mod:${modName}` : "";
+    for (const [inp, field] of [[this.keySectionInput, "keySectionRaw"], [this.keyChordInput, "keyChordRaw"], [this.keyActionInput, "keyActionRaw"]]) {
+      const value = field === "keySectionRaw" ? defaultSection : "";
+      inp.set_value(value);
+      this[field] = value;
+    }
+    this.keySectionInput.focus();
+    cx.notify();
+  }
+
+  onEditKey(cx, binding, modName = null) {
+    const action = findBinding(this.keysData, binding.section, binding.chord);
+    if (action === null) return; // stale selection — nothing to edit
+    this.keyFormMode = "edit";
+    this.keyFormMod = modName;
+    this.editingKey = { section: binding.section, chord: binding.chord };
+    this.keyFormError = null;
+    this.confirmDeleteKey = null;
+    const actionText = typeof action === "string" ? action : JSON.stringify(action);
+    this.keySectionInput.set_value(binding.section);
+    this.keySectionRaw = binding.section;
+    this.keyChordInput.set_value(binding.chord);
+    this.keyChordRaw = binding.chord;
+    this.keyActionInput.set_value(actionText);
+    this.keyActionRaw = actionText;
+    this.keySectionInput.focus();
+    cx.notify();
+  }
+
+  onCancelKeyForm(cx) {
+    this.keyFormMode = "view";
+    this.keyFormMod = null;
+    this.editingKey = null;
+    this.keyFormError = null;
+    cx.notify();
+  }
+
+  onSaveKey(cx) {
+    if (this.keyFormMode === "view") return;
+    const mode = this.keyFormMode;
+    const editing = mode === "edit" ? this.editingKey : null;
+    this.runTask(cx, mode === "add" ? "Adding keybinding…" : "Saving keybinding…", async (cx) => {
+      const known = {
+        layouts: new Set(this.layouts.map((l) => l.name)),
+        mods: new Set(this.mods.map((m) => m.name)),
+        existing: new Set(Object.keys(this.keysData ?? {})),
+      };
+      const sec = parseSectionInput(this.keySectionRaw, known);
+      if (!sec.ok) { this.keyFormError = sec.error; return; }
+      const chord = parseChordInput(this.keyChordRaw);
+      if (!chord.ok) { this.keyFormError = chord.error; return; }
+      const action = parseActionInput(this.keyActionRaw);
+      if (!action.ok) { this.keyFormError = action.error; return; }
+      this.keyFormError = null;
+
+      const moved = Boolean(editing && (editing.section !== sec.section || editing.chord !== chord.chord));
+      let saved;
+      try {
+        saved = await this.mutateKeysFile(cx, (freshData) => {
+          // Conflict gate: the target slot must be free — or be exactly the
+          // binding being edited. The same chord in OTHER sections is legal by
+          // design (the more specific section wins), so it only earns a note.
+          const existing = findBinding(freshData, sec.section, chord.chord);
+          const sameSlotAsEdited = editing && editing.section === sec.section && editing.chord === chord.chord;
+          if (existing !== null && !sameSlotAsEdited) {
+            throw new Error(`"${chord.chord}" is already registered in ${sec.section} — edit that binding or choose another key.`);
+          }
+          let data = freshData;
+          if (moved) data = applyRemoveBinding(data, editing.section, editing.chord).data; // free the old slot first
+          const cross = findChordConflicts(data, sec.section, chord.chord);
+          const up = applyUpsertBinding(data, sec.section, chord.chord, action.action);
+          return { ...up, cross };
+        });
+      } catch (err) {
+        this.keyFormError = String(err?.message ?? err); // stay in the form with the error inline
+        return;
+      }
+
+      this.keyFormMode = "view";
+      this.keyFormMod = null;
+      this.editingKey = null;
+      await this.reload();
+      const verb = moved ? "Moved" : editing ? "Updated" : saved.created ? "Added" : "Updated";
+      const crossNote = saved.cross.length > 0
+        ? ` Note: also registered in ${saved.cross.map((c) => c.section).join(", ")} — the more specific section wins.`
+        : "";
+      this.statusMessage = { level: "success", text: `${verb} "${chord.chord}" → ${formatKeyAction(action.action)} in ${sec.section}.${crossNote}` };
+    });
+  }
+
+  onDeleteKeyConfirmed(cx) {
+    const req = this.confirmDeleteKey;
+    if (!req) return;
+    this.runTask(cx, `Removing ${req.chord}…`, async (cx) => {
+      try {
+        await this.mutateKeysFile(cx, (freshData) => {
+          // Removal gate: the binding must still exist at save time.
+          if (findBinding(freshData, req.section, req.chord) === null) {
+            throw new Error(`"${req.chord}" is no longer registered in ${req.section} — it was already removed.`);
+          }
+          return applyRemoveBinding(freshData, req.section, req.chord);
+        });
+      } catch (err) {
+        this.confirmDeleteKey = null;
+        await this.reload();
+        this.statusMessage = { level: "error", text: String(err?.message ?? err) };
+        return;
+      }
+      this.confirmDeleteKey = null;
+      await this.reload();
+      this.statusMessage = { level: "info", text: `Removed "${req.chord}" from ${req.section}.` };
+    });
+  }
+
+  onOpenKeysFolder(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        await openFolderInOS(parentDir(keysPath()));
+      } catch (err) {
+        this.statusMessage = { level: "error", text: String(err?.message ?? err) };
+        cx.notify();
+      }
+    });
+  }
+
+  /**
+   * Bindings that belong to this mod: its own "mod:<name>" section plus any
+   * binding elsewhere whose action invokes it (scan-time references).
+   */
+  bindingsForMod(mod) {
+    const out = [];
+    const seen = new Set();
+    const push = (section, chord, action) => {
+      const k = `${section}\u0000${chord}`;
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push({ section, chord, action });
+    };
+    const ownSection = `mod:${mod.name}`;
+    const own = this.keysData?.[ownSection];
+    if (own && typeof own === "object") {
+      for (const [chord, action] of Object.entries(own)) push(ownSection, chord, action);
+    }
+    for (const k of mod.references?.keys ?? []) push(k.section, k.chord, k.action);
+    return out;
+  }
+
+  renderModKeysCard(t, mod) {
+    const bindings = this.bindingsForMod(mod);
+    const body = [];
+
+    if (this.keysLoadError) {
+      body.push(
+        div()
+          .text_size(11)
+          .text_color(t.ansi3 ?? t.done)
+          .child(`keys.json could not be read — bindings cannot be edited: ${this.keysLoadError}`)
+      );
+    }
+
+    bindings.forEach((b, i) => {
+      const pending = this.confirmDeleteKey?.section === b.section && this.confirmDeleteKey?.chord === b.chord;
+      if (pending) {
+        body.push(
+          h_flex()
+            .gap(6)
+            .items_center()
+            .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.foreground).child(`Remove "${b.chord}" from ${b.section}?`))
+            .child(this.btn(t, `mm-modkey-cancel-${i}`, "Cancel", (_e, cx) => { this.confirmDeleteKey = null; cx.notify(); }))
+            .child(this.btn(t, `mm-modkey-confirm-${i}`, "Delete", (_e, cx) => this.onDeleteKeyConfirmed(cx), { danger: true, disabled: this.busy }))
+        );
+        return;
+      }
+      body.push(
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(div().flex_none().text_size(11.5).font_semibold().text_color(t.foreground).child(b.chord))
+          .child(this.badge(t, b.section, t.muted))
+          .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(formatKeyAction(b.action)))
+          .child(this.btn(t, `mm-modkey-edit-${i}`, "Edit", (_e, cx) => this.onEditKey(cx, b, mod.name), { disabled: this.busy }))
+          .child(this.btn(t, `mm-modkey-del-${i}`, "Delete", (_e, cx) => { this.confirmDeleteKey = { section: b.section, chord: b.chord }; cx.notify(); }, { danger: true, disabled: this.busy }))
+      );
+    });
+
+    if (bindings.length === 0 && !this.keysLoadError) {
+      body.push(div().text_size(11).text_color(t.dim).child("No keybindings invoke this mod yet."));
+    }
+
+    return this.renderSectionCard(
+      t,
+      "Keybindings",
+      [
+        ...body,
+        h_flex()
+          .gap(6)
+          .items_center()
+          .child(div().flex_none().text_size(10.5).text_color(t.dim).child("Sections apply live — terminal over layout:<name> over global."))
+          .child(
+            this.textLink(t, "mm-modkey-open-path", `${keysPath()} ↗`, (_e, cx) => this.onOpenKeysFolder(cx), {
+              dim: true,
+              truncate: true,
+              tooltip: "Open the Herdr config folder in file manager",
+            })
+          ),
+      ],
+      this.btn(t, "mm-modkey-add", "+ Add Binding", (_e, cx) => this.onAddKey(cx, mod.name), { disabled: this.busy })
+    );
+  }
+
+  renderKeyForm(t) {
+    const editing = this.keyFormMode === "edit" && this.editingKey;
+    const chordCheck = parseChordInput(this.keyChordRaw);
+    const normalizedHint =
+      chordCheck.ok && this.keyChordRaw.trim().toLowerCase() !== chordCheck.chord ? `→ ${chordCheck.chord}` : null;
+
+    const field = (state, focusedId) =>
+      Input.new(state)
+        .w(380)
+        .h(26)
+        .px(8)
+        .rounded(6)
+        .border_1()
+        .border_color(this.focusedInput === focusedId ? t.accent : t.input)
+        .bg(t.background)
+        .text_size(11.5)
+        .text_color(t.foreground);
+
+    return v_flex()
+      .id("mm-key-form")
+      .flex_1()
+      .min_h(0)
+      .min_w(0)
+      .p(14)
+      .gap(12)
+      .overflow_y_scrollbar()
+      .child(
+        h_flex().items_center().justify_between()
+          .child(div().text_size(13.5).font_semibold().child(`${editing ? `Edit ${this.editingKey.chord}` : "Add Keybinding"}${this.keyFormMod ? ` · ${this.keyFormMod}` : ""}`))
+          .child(this.textLink(t, "mm-key-form-cancel", "Cancel", (_e, cx) => this.onCancelKeyForm(cx)))
+      )
+      .child(div().text_size(11).font_medium().text_color(t.muted).child("Section"))
+      .child(field(this.keySectionInput, "key-section"))
+      .child(div().text_size(10.5).text_color(t.dim).child("global · terminal · layout:<name> (while that layout shows) · mod:<name>"))
+      .child(div().text_size(11).font_medium().text_color(t.muted).child("Key"))
+      .child(field(this.keyChordInput, "key-chord"))
+      .when(Boolean(normalizedHint), (el) => el.child(div().text_size(10.5).text_color(t.dim).child(normalizedHint)))
+      .when(chordCheck.ok && Boolean(chordCheck.warning), (el) =>
+        el.child(div().text_size(10.5).text_color(t.ansi3 ?? t.done).child(`⚠ ${chordCheck.warning}`))
+      )
+      .child(div().text_size(11).font_medium().text_color(t.muted).child("Action"))
+      .child(field(this.keyActionInput, "key-action"))
+      .child(div().text_size(10.5).text_color(t.dim).child('String ("mod.open:modman", "send:text") or JSON object ({"command": …, "args": …})'))
+      .when(Boolean(this.keyFormError), (el) =>
+        el.child(div().text_size(11).text_color(t.ansi1 ?? t.blocked).child(this.keyFormError))
+      )
+      .child(
+        h_flex().gap(8).items_center()
+          .child(this.btn(t, "mm-key-save", editing ? "Save Changes" : "Add Binding", (_e, cx) => this.onSaveKey(cx), { primary: true, disabled: this.busy }))
+          .child(this.btn(t, "mm-key-form-cancel-btn", "Cancel", (_e, cx) => this.onCancelKeyForm(cx), { disabled: this.busy }))
+      );
+  }
+
   renderFilterBar(t, counts) {
     const tabs = [
       { id: "installed", label: `Mods (${counts.installed})` },
@@ -834,6 +1157,11 @@ export default class Modman extends View {
                   this.actionMenuOpen = false;
                   this.layoutMenuOpen = false;
                   this.confirmDeleteLayout = null;
+                  this.keyFormMode = "view";
+                  this.keyFormMod = null;
+                  this.editingKey = null;
+                  this.keyFormError = null;
+                  this.confirmDeleteKey = null;
                   if (tab.id === "install") {
                     this.installCandidates = null;
                     this.installInput.focus();
@@ -853,23 +1181,6 @@ export default class Modman extends View {
                 .child(tab.label);
             })
           )
-      )
-      .child(
-        h_flex()
-          .gap(6)
-          .items_center()
-          .child(
-            Input.new(this.searchInput)
-              .w(240)
-              .h(26)
-              .px(8)
-              .rounded(6)
-              .border_1()
-              .border_color(this.focusedInput === "search" ? t.accent : t.input)
-              .bg(t.background)
-              .text_size(11.5)
-              .text_color(t.foreground)
-          )
       );
   }
 
@@ -884,7 +1195,7 @@ export default class Modman extends View {
         .p(16)
         .items_center()
         .justify_center()
-        .child(div().text_size(12).text_color(t.dim).child("No matching mods."));
+        .child(div().text_size(12).text_color(t.dim).child("No mods found."));
     }
 
     return v_flex()
@@ -976,7 +1287,7 @@ export default class Modman extends View {
         .p(16)
         .items_center()
         .justify_center()
-        .child(div().text_size(12).text_color(t.dim).child(this.searchQuery.trim() ? "No matching layouts." : "No layouts found."));
+        .child(div().text_size(12).text_color(t.dim).child("No layouts found."));
     }
 
     return v_flex()
@@ -1047,6 +1358,18 @@ export default class Modman extends View {
       );
   }
 
+  onSwitchLayout(cx, layout) {
+    if (!layout || layout.isActive) return;
+    this.runTask(cx, `Switching to ${layout.name}…`, async (cx) => {
+      switchActiveLayout(layout.name);
+      // Give the app a moment to apply the switch so shared("layout") — and
+      // therefore the rescan below — reports the new layout as active.
+      await cx.sleep(150);
+      await this.reload();
+      this.statusMessage = { level: "success", text: `Switched the window to layout "${layout.name}".` };
+    });
+  }
+
   onOpenLayoutFolder(cx, layout) {
     cx.spawn(async (cx) => {
       try {
@@ -1096,7 +1419,19 @@ export default class Modman extends View {
 
     // Header controls mirror mod management: a primary update/sync action plus
     // a ⋯ menu holding check/sync/unlink and the (guarded) delete action.
+    // Switching the window to a layout is offered for every listed layout —
+    // shipped ones included (e.g. back to Herdr's main). It hides when this is
+    // the layout already shown; the title row carries the Active badge then.
     const headerControls = [];
+    if (!layout.isActive) {
+      headerControls.push(
+        this.btn(t, "mm-lay-act-switch", "Switch", (_e, cx) => this.onSwitchLayout(cx, layout), {
+          primary: !(lsource && (layout.hasUpdate || layout.needsSync)),
+          disabled: this.busy,
+          tooltip: `Show the "${layout.name}" layout in this window`,
+        })
+      );
+    }
     if (layout.shipped) {
       headerControls.push(
         this.btn(t, "mm-lay-act-folder", "Open Folder", (_e, cx) => this.onOpenLayoutFolder(cx, layout), {
@@ -1139,6 +1474,14 @@ export default class Modman extends View {
       }
 
       const menuItems = [
+        this.menuItem(
+          t,
+          "mm-lay-menu-switch",
+          layout.isActive ? "Already Active" : "Switch to This Layout",
+          (_e, cx) => this.onSwitchLayout(cx, layout),
+          { disabled: this.busy || layout.isActive, menuStateKey: "layoutMenuOpen" }
+        ),
+        this.menuDivider(t),
         ...(group1.length > 0 ? [...group1, this.menuDivider(t)] : []),
         ...group2,
         this.menuDivider(t),
@@ -1301,37 +1644,36 @@ export default class Modman extends View {
             [
               lsource.webUrl
                 ? h_flex()
-                    .gap(6)
-                    .items_center()
-                    .child(div().text_size(11.5).text_color(t.muted).flex_none().child("Repo:"))
-                    .child(
-                      div()
-                        .id(`mm-lay-open-repo-${layout.name}`)
-                        .cursor_pointer()
-                        .hover((el) => el.text_color(t.accent))
-                        .on_click((_e, cx) => cx.open_url(lsource.webUrl))
-                        .text_size(11.5)
-                        .text_color(t.foreground)
-                        .child(repoLabel)
-                    )
+                  .gap(6)
+                  .items_center()
+                  .child(div().text_size(11.5).text_color(t.muted).flex_none().child("Repo:"))
+                  .child(
+                    div()
+                      .id(`mm-lay-open-repo-${layout.name}`)
+                      .cursor_pointer()
+                      .hover((el) => el.text_color(t.accent))
+                      .on_click((_e, cx) => cx.open_url(lsource.webUrl))
+                      .text_size(11.5)
+                      .text_color(t.foreground)
+                      .child(repoLabel)
+                  )
                 : div().text_size(11.5).text_color(t.muted).child(`Repo: ${lsource.repoUrl}`),
               div()
                 .text_size(11.5)
                 .text_color(t.muted)
                 .child(
                   `Branch: ${lsource.branch ?? "default"}` +
-                    (lsource.subpath ? ` · Subpath: ${lsource.subpath}` : "") +
-                    ` · Commit: ${shaDisplay}`
+                  (lsource.subpath ? ` · Subpath: ${lsource.subpath}` : "") +
+                  ` · Commit: ${shaDisplay}`
                 ),
               lmeta.lastCheckedAt || lmeta.lastSyncedAt
                 ? div()
-                    .text_size(10.5)
-                    .text_color(t.dim)
-                    .child(
-                      `Last checked: ${lmeta.lastCheckedAt ? new Date(lmeta.lastCheckedAt).toLocaleString() : "never"}${
-                        lmeta.lastSyncedAt ? ` · Last synced: ${new Date(lmeta.lastSyncedAt).toLocaleString()}` : ""
-                      }`
-                    )
+                  .text_size(10.5)
+                  .text_color(t.dim)
+                  .child(
+                    `Last checked: ${lmeta.lastCheckedAt ? new Date(lmeta.lastCheckedAt).toLocaleString() : "never"}${lmeta.lastSyncedAt ? ` · Last synced: ${new Date(lmeta.lastSyncedAt).toLocaleString()}` : ""
+                    }`
+                  )
                 : null,
               lmeta.lastError
                 ? div().text_size(10.5).text_color(t.danger ?? t.error ?? t.muted).child(`Last error: ${lmeta.lastError}`)
@@ -1441,9 +1783,9 @@ export default class Modman extends View {
           ),
         orphans.length > 0
           ? div()
-              .text_size(11.5)
-              .text_color(t.ansi3 ?? t.done)
-              .child(`Used only by this layout: ${orphans.join(", ")}`)
+            .text_size(11.5)
+            .text_color(t.ansi3 ?? t.done)
+            .child(`Used only by this layout: ${orphans.join(", ")}`)
           : null,
         div().text_size(11.5).text_color(t.muted).child(`Keybindings referencing this layout: ${layout.keyCount ?? 0}`),
         h_flex()
@@ -1629,6 +1971,11 @@ export default class Modman extends View {
         .items_center()
         .justify_center()
         .child(div().text_size(12.5).text_color(t.dim).child("Select a mod to inspect and manage."));
+    }
+
+    // The add/edit form takes over this pane while it is open for this mod.
+    if (this.keyFormMode !== "view" && this.keyFormMod === mod.name) {
+      return this.renderKeyForm(t);
     }
 
     const meta = mod.meta;
@@ -2019,31 +2366,31 @@ export default class Modman extends View {
           [
             source.webUrl
               ? h_flex()
-                  .gap(6)
-                  .items_center()
-                  .child(div().flex_none().text_size(11.5).text_color(t.muted).child("Repo:"))
-                  .child(
-                    this.textLink(t, "mm-open-repo", `${repoLabel} ↗`, (_e, cx) => cx.open_url(source.webUrl), {
-                      accent: true,
-                      truncate: true,
-                      tooltip: source.webUrl,
-                    })
-                  )
+                .gap(6)
+                .items_center()
+                .child(div().flex_none().text_size(11.5).text_color(t.muted).child("Repo:"))
+                .child(
+                  this.textLink(t, "mm-open-repo", `${repoLabel} ↗`, (_e, cx) => cx.open_url(source.webUrl), {
+                    accent: true,
+                    truncate: true,
+                    tooltip: source.webUrl,
+                  })
+                )
               : div().text_size(11.5).text_color(t.foreground).child(`Repo: ${source.repoUrl}`),
             div()
               .text_size(11.5)
               .text_color(t.muted)
               .child(
                 `Branch: ${source.branch ?? "default"}` +
-                  (source.subpath ? ` · Subpath: ${source.subpath}` : "") +
-                  ` · Commit: ${shaDisplay}`
+                (source.subpath ? ` · Subpath: ${source.subpath}` : "") +
+                ` · Commit: ${shaDisplay}`
               ),
             div()
               .text_size(11)
               .text_color(t.dim)
               .child(
                 `Last checked: ${formatAgo(meta.lastCheckedAt)}` +
-                  (meta.hasBackup ? ` · Backup: ${shortSha(meta.backupSha)} (${formatAgo(meta.backupAt)})` : "")
+                (meta.hasBackup ? ` · Backup: ${shortSha(meta.backupSha)} (${formatAgo(meta.backupAt)})` : "")
               ),
             meta.lastError
               ? div().text_size(11).text_color(t.ansi1 ?? t.blocked).child(`Last error: ${meta.lastError}`)
@@ -2051,12 +2398,12 @@ export default class Modman extends View {
           ].filter(Boolean),
           source.webUrl && meta?.hasRecipe
             ? this.textLink(
-                t,
-                "mm-open-recipe",
-                "RECIPE.md ↗",
-                (_e, cx) => cx.open_url(`${source.webUrl}/blob/${source.branch || "HEAD"}/RECIPE.md`),
-                { tooltip: "Open RECIPE.md on GitHub" }
-              )
+              t,
+              "mm-open-recipe",
+              "RECIPE.md ↗",
+              (_e, cx) => cx.open_url(`${source.webUrl}/blob/${source.branch || "HEAD"}/RECIPE.md`),
+              { tooltip: "Open RECIPE.md on GitHub" }
+            )
             : null
         )
       );
@@ -2065,36 +2412,36 @@ export default class Modman extends View {
         this.renderSectionCard(t, "Source & Tracking", [
           mod.detectedGit
             ? h_flex()
-                .items_center()
-                .justify_between()
-                .gap(8)
-                .p(8)
-                .rounded(6)
-                .bg(t.background)
-                .child(
-                  v_flex()
-                    .flex_1()
-                    .min_w(0)
-                    .gap(2)
-                    .child(div().text_size(11.5).font_medium().text_color(t.foreground).child("Git repository detected"))
-                    .child(
-                      div()
-                        .text_size(11)
-                        .text_color(t.dim)
-                        .truncate()
-                        .child(`${mod.detectedGit.source.webUrl || mod.detectedGit.source.repoUrl} (${shortSha(mod.detectedGit.sha)})`)
-                    )
-                )
-                .child(
-                  this.btn(t, "mm-adopt-git", "Adopt", (_e, cx) => this.onAdoptGit(cx, mod), {
-                    primary: true,
-                    disabled: this.busy,
-                  })
-                )
+              .items_center()
+              .justify_between()
+              .gap(8)
+              .p(8)
+              .rounded(6)
+              .bg(t.background)
+              .child(
+                v_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .gap(2)
+                  .child(div().text_size(11.5).font_medium().text_color(t.foreground).child("Git repository detected"))
+                  .child(
+                    div()
+                      .text_size(11)
+                      .text_color(t.dim)
+                      .truncate()
+                      .child(`${mod.detectedGit.source.webUrl || mod.detectedGit.source.repoUrl} (${shortSha(mod.detectedGit.sha)})`)
+                  )
+              )
+              .child(
+                this.btn(t, "mm-adopt-git", "Adopt", (_e, cx) => this.onAdoptGit(cx, mod), {
+                  primary: true,
+                  disabled: this.busy,
+                })
+              )
             : div()
-                .text_size(11.5)
-                .text_color(t.dim)
-                .child("No upstream repository linked yet. Link one below to enable update checks."),
+              .text_size(11.5)
+              .text_color(t.dim)
+              .child("No upstream repository linked yet. Link one below to enable update checks."),
           h_flex()
             .gap(6)
             .items_center()
@@ -2140,25 +2487,23 @@ export default class Modman extends View {
     // Usage & Metadata
     const layoutText = mod.references.layouts.length
       ? mod.references.layouts
-          .map((l) => `${l.layout}${l.shipped ? " (shipped)" : ""}`)
-          .join(", ")
+        .map((l) => `${l.layout}${l.shipped ? " (shipped)" : ""}`)
+        .join(", ")
       : "None (palette / overlay / standalone)";
 
-    const keyLines = mod.references.keys.map((k) => `[${k.section}] ${k.chord} → ${formatKeyAction(k.action)}`);
     const modJsonSummary = mod.modJson
       ? `place: ${mod.modJson.place ?? "none"}` +
-        (mod.modJson.overlay ? ` · overlay: ${mod.modJson.overlay.width ?? "?"}×${mod.modJson.overlay.height ?? "?"}` : "") +
-        (Array.isArray(mod.modJson.palette) ? ` · palette: ${mod.modJson.palette.length}` : "") +
-        (Array.isArray(mod.modJson.link_handlers) ? ` · link rules: ${mod.modJson.link_handlers.length}` : "")
+      (mod.modJson.overlay ? ` · overlay: ${mod.modJson.overlay.width ?? "?"}×${mod.modJson.overlay.height ?? "?"}` : "") +
+      (Array.isArray(mod.modJson.palette) ? ` · palette: ${mod.modJson.palette.length}` : "") +
+      (Array.isArray(mod.modJson.link_handlers) ? ` · link rules: ${mod.modJson.link_handlers.length}` : "")
       : "No mod.json";
+
+    cards.push(this.renderModKeysCard(t, mod));
 
     cards.push(
       this.renderSectionCard(t, "Details & References", [
         div().text_size(11.5).text_color(t.foreground).child(`Manifest: ${modJsonSummary}`),
         div().text_size(11.5).text_color(t.muted).child(`Layouts: ${layoutText}`),
-        keyLines.length > 0
-          ? div().text_size(11.5).text_color(t.muted).child(`Keybindings: ${keyLines.join(" · ")}`)
-          : div().text_size(11.5).text_color(t.dim).child("Keybindings: None"),
         mod.isSymlink
           ? div().text_size(11).text_color(t.ansi4 ?? t.accent).child(`Symlink → ${mod.symlinkTarget ?? "?"}`)
           : null,
@@ -2227,6 +2572,42 @@ export default class Modman extends View {
       .children(cards);
   }
 
+  /**
+   * (Re)create the Install-tab inputs. InputState fixes its placeholder at
+   * creation and may only be created in init or an event handler, so switching
+   * the Mod/Layout kind rebuilds both states — preserving typed text — to keep
+   * their hints matching the selected target.
+   */
+  wireInstallInputs() {
+    const layout = this.installKind === "layout";
+
+    try { this.installInput?.release(); } catch { }
+    this.installInput = InputState.new({
+      placeholder: `owner/repo, github.com/..., or ${layout ? "herdr.dev/layouts/..." : "herdr.dev/mods/..."}`,
+      value: this.installUrl,
+    });
+    this.installInput.on("change", (_e, cx) => {
+      this.installUrl = this.installInput.value();
+      cx.notify();
+    });
+    this.installInput.on("submit", (_e, cx) => this.onInstall(cx));
+    this.installInput.on("focus", (_e, cx) => { this.focusedInput = "install"; cx.notify(); });
+    this.installInput.on("blur", (_e, cx) => { if (this.focusedInput === "install") this.focusedInput = null; cx.notify(); });
+
+    try { this.discoverInput?.release(); } catch { }
+    this.discoverInput = InputState.new({
+      placeholder: `Filter topic:${layout ? "herdr-layout" : "herdr-mod"} repositories...`,
+      value: this.discoverQuery,
+    });
+    this.discoverInput.on("change", (_e, cx) => {
+      this.discoverQuery = this.discoverInput.value();
+      cx.notify();
+    });
+    this.discoverInput.on("submit", (_e, cx) => this.onDiscover(cx));
+    this.discoverInput.on("focus", (_e, cx) => { this.focusedInput = "discover"; cx.notify(); });
+    this.discoverInput.on("blur", (_e, cx) => { if (this.focusedInput === "discover") this.focusedInput = null; cx.notify(); });
+  }
+
   installKindChip(t, id, kind, label) {
     const active = this.installKind === kind;
     return h_flex()
@@ -2247,6 +2628,7 @@ export default class Modman extends View {
         this.installCandidates = null;
         this.discoverResults = null;
         this.statusMessage = null;
+        this.wireInstallInputs(); // placeholders follow the selected target
         cx.notify();
       })
       .child(label);
@@ -2272,35 +2654,35 @@ export default class Modman extends View {
               this.installKindChip(t, "mm-install-kind-mod", "mod", "Mod"),
               this.installKindChip(t, "mm-install-kind-layout", "layout", "Layout"),
             ]),
-          h_flex()
-            .gap(8)
-            .items_center()
-            .child(
-              Input.new(this.installInput)
-                .flex_1()
-                .h(30)
-                .px(10)
-                .rounded(7)
-                .border_1()
-                .border_color(this.focusedInput === "install" ? t.accent : t.input)
-                .bg(t.background)
-                .text_size(12)
-                .text_color(t.foreground)
-            )
-            .child(
-              this.btn(
-                t,
-                "mm-install-go",
-                "Install",
-                (_e, cx) => (this.installKind === "layout" ? this.onInstallLayout(cx) : this.onInstall(cx)),
-                {
-                  primary: true,
-                  disabled: this.busy || !this.installUrl.trim(),
-                }
+            h_flex()
+              .gap(8)
+              .items_center()
+              .child(
+                Input.new(this.installInput)
+                  .flex_1()
+                  .h(30)
+                  .px(10)
+                  .rounded(7)
+                  .border_1()
+                  .border_color(this.focusedInput === "install" ? t.accent : t.input)
+                  .bg(t.background)
+                  .text_size(12)
+                  .text_color(t.foreground)
               )
-            ),
-          this.installKind === "mod"
-            ? h_flex()
+              .child(
+                this.btn(
+                  t,
+                  "mm-install-go",
+                  "Install",
+                  (_e, cx) => (this.installKind === "layout" ? this.onInstallLayout(cx) : this.onInstall(cx)),
+                  {
+                    primary: true,
+                    disabled: this.busy || !this.installUrl.trim(),
+                  }
+                )
+              ),
+            this.installKind === "mod"
+              ? h_flex()
                 .id("mm-merge-keys-toggle")
                 .gap(6)
                 .items_center()
@@ -2329,17 +2711,17 @@ export default class Modman extends View {
                     .text_color(t.muted)
                     .child("Merge non-conflicting shortcuts from repo keys.json if present")
                 )
-            : null,
-          this.installKind === "layout"
-            ? div()
+              : null,
+            this.installKind === "layout"
+              ? div()
                 .text_size(11)
                 .text_color(t.dim)
                 .child(
                   "Scans layouts/*.json in the repository (or an explicit path to a .json file). Installs into ~/.config/herdr-app/layouts/ and records the git source for update checks."
                 )
-            : null,
-          this.installCandidates
-            ? v_flex()
+              : null,
+            this.installCandidates
+              ? v_flex()
                 .pt(4)
                 .gap(6)
                 .child(
@@ -2378,8 +2760,8 @@ export default class Modman extends View {
                       )
                   )
                 )
-            : null,
-        ].filter(Boolean))
+              : null,
+          ].filter(Boolean))
       )
       .child(
         this.renderSectionCard(
@@ -2414,67 +2796,67 @@ export default class Modman extends View {
               ),
             ...(this.discoverResults === null
               ? [
-                  div()
-                    .text_size(11.5)
-                    .text_color(t.dim)
-                    .child(
-                      this.installKind === "layout"
-                        ? "Click \"Load Community Layouts\" to browse public GitHub repositories tagged with herdr-layout."
-                        : "Click \"Load Community Mods\" to browse public GitHub repositories tagged with herdr-mod.",
-                    ),
-                ]
+                div()
+                  .text_size(11.5)
+                  .text_color(t.dim)
+                  .child(
+                    this.installKind === "layout"
+                      ? "Click \"Load Community Layouts\" to browse public GitHub repositories tagged with herdr-layout."
+                      : "Click \"Load Community Mods\" to browse public GitHub repositories tagged with herdr-mod.",
+                  ),
+              ]
               : this.discoverResults.length === 0
                 ? [div().text_size(11.5).text_color(t.dim).child("No repositories matched your filter.")]
                 : this.discoverResults.map((repo) =>
-                    h_flex()
-                      .id(`mm-disc-${repo.fullName}`)
-                      .p(9)
-                      .gap(10)
-                      .rounded(7)
-                      .bg(t.background)
-                      .items_center()
-                      .justify_between()
-                      .child(
-                        v_flex()
-                          .flex_1()
-                          .min_w(0)
-                          .gap(2)
-                          .child(
-                            h_flex()
-                              .gap(8)
-                              .items_center()
-                              .child(div().text_size(12).font_semibold().text_color(t.foreground).child(repo.fullName))
-                              .child(div().text_size(11).text_color(t.ansi3 ?? t.dim).child(`★ ${repo.stars}`))
+                  h_flex()
+                    .id(`mm-disc-${repo.fullName}`)
+                    .p(9)
+                    .gap(10)
+                    .rounded(7)
+                    .bg(t.background)
+                    .items_center()
+                    .justify_between()
+                    .child(
+                      v_flex()
+                        .flex_1()
+                        .min_w(0)
+                        .gap(2)
+                        .child(
+                          h_flex()
+                            .gap(8)
+                            .items_center()
+                            .child(div().text_size(12).font_semibold().text_color(t.foreground).child(repo.fullName))
+                            .child(div().text_size(11).text_color(t.ansi3 ?? t.dim).child(`★ ${repo.stars}`))
+                        )
+                        .child(
+                          div()
+                            .text_size(11)
+                            .text_color(t.muted)
+                            .truncate()
+                            .child(repo.description || "No description")
+                        )
+                    )
+                    .child(
+                      h_flex()
+                        .gap(6)
+                        .flex_none()
+                        .child(
+                          this.btn(t, `mm-disc-open-${repo.fullName}`, "↗", (_e, cx) => cx.open_url(repo.htmlUrl))
+                        )
+                        .child(
+                          this.btn(
+                            t,
+                            `mm-disc-inst-${repo.fullName}`,
+                            "Install",
+                            (_e, cx) =>
+                              this.installKind === "layout"
+                                ? this.onInstallLayout(cx, repo.fullName)
+                                : this.onInstall(cx, repo.fullName),
+                            { primary: true, disabled: this.busy }
                           )
-                          .child(
-                            div()
-                              .text_size(11)
-                              .text_color(t.muted)
-                              .truncate()
-                              .child(repo.description || "No description")
-                          )
-                      )
-                      .child(
-                        h_flex()
-                          .gap(6)
-                          .flex_none()
-                          .child(
-                            this.btn(t, `mm-disc-open-${repo.fullName}`, "↗", (_e, cx) => cx.open_url(repo.htmlUrl))
-                          )
-                          .child(
-                            this.btn(
-                              t,
-                              `mm-disc-inst-${repo.fullName}`,
-                              "Install",
-                              (_e, cx) =>
-                                this.installKind === "layout"
-                                  ? this.onInstallLayout(cx, repo.fullName)
-                                  : this.onInstall(cx, repo.fullName),
-                              { primary: true, disabled: this.busy }
-                            )
-                          )
-                      )
-                  )),
+                        )
+                    )
+                )),
           ]
         )
       );
@@ -2570,6 +2952,8 @@ export default class Modman extends View {
         if (e.key === "escape") {
           if (this.actionMenuOpen) this.actionMenuOpen = false;
           else if (this.layoutMenuOpen) this.layoutMenuOpen = false;
+          else if (this.confirmDeleteKey) this.confirmDeleteKey = null;
+          else if (this.keyFormMode !== "view") { this.keyFormMode = "view"; this.keyFormMod = null; this.editingKey = null; this.keyFormError = null; }
           else if (this.confirmDeleteLayout) this.confirmDeleteLayout = null;
           else if (this.pendingBackupDelete) this.pendingBackupDelete = null;
           else if (this.confirmDelete) this.confirmDelete = null;
@@ -2578,6 +2962,23 @@ export default class Modman extends View {
           else closeOverlay(props()?.overlay);
           cx.notify();
           cx.stop_propagation();
+        } else if (this.focusedInput === "key-chord" && this.keyFormMode !== "view") {
+          // Capture mode: while the key field is focused, real presses become
+          // normalized chords instead of typed text. Bare navigation keys keep
+          // their normal meaning, and modifier-only presses are ignored so
+          // holding Cmd before a combo doesn't leave "cmd" in the field.
+          const ks = String(e.keystroke ?? "");
+          const tokens = ks.split("-").filter(Boolean);
+          const modifierOnly =
+            tokens.length > 0 && tokens.every((tk) => CHORD_MODIFIER_TOKENS.has(tk)) && !ks.endsWith("-");
+          const navKey = ["enter", "tab", "backspace", "left", "right", "up", "down"].includes(ks);
+          if (ks && !modifierOnly && !navKey) {
+            this.keyChordInput.set_value(ks);
+            this.keyChordRaw = ks;
+            this.keyFormError = null;
+            cx.notify();
+            cx.stop_propagation();
+          }
         }
       })
       .size_full()
@@ -2591,17 +2992,17 @@ export default class Modman extends View {
           ? this.renderInstallView(t)
           : this.filterTab === "layouts"
             ? h_flex()
-                .flex_1()
-                .min_h(0)
-                .min_w(0)
-                .child(this.renderLayoutList(t, visibleLayouts))
-                .child(this.renderLayoutDetail(t, selectedLayout))
+              .flex_1()
+              .min_h(0)
+              .min_w(0)
+              .child(this.renderLayoutList(t, visibleLayouts))
+              .child(this.renderLayoutDetail(t, selectedLayout))
             : h_flex()
-                .flex_1()
-                .min_h(0)
-                .min_w(0)
-                .child(this.renderList(t, visible))
-                .child(this.renderDetail(t, selected, counts))
+              .flex_1()
+              .min_h(0)
+              .min_w(0)
+              .child(this.renderList(t, visible))
+              .child(this.renderDetail(t, selected, counts))
       )
       .child(this.renderFooter(t));
   }
