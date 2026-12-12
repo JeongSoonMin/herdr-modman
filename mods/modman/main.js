@@ -55,6 +55,38 @@ function shortSha(sha) {
   return sha ? String(sha).slice(0, 7) : "–";
 }
 
+// Version display for list rows and tracking cards. Neither mod.json nor layout
+// files carry a semantic version field — the tracked git commit SHA is the de
+// facto version. A mod may still declare a top-level `version` in its mod.json;
+// when present it is shown alongside the SHA. Returns null when there is nothing
+// meaningful to show (shipped, untracked, or linked-but-unsynced).
+function semverLabel(modJson) {
+  const v = typeof modJson?.version === "string" ? modJson.version.trim() : "";
+  if (!v) return null;
+  return /^v/i.test(v) ? v : `v${v}`;
+}
+
+function versionText(entry) {
+  const meta = entry?.meta;
+  if (!meta?.source || !meta?.installedSha || entry.needsSync) return null;
+  const shaPart =
+    entry.hasUpdate && meta.remoteSha
+      ? `${shortSha(meta.installedSha)} → ${shortSha(meta.remoteSha)}`
+      : shortSha(meta.installedSha);
+  const semver = semverLabel(entry.modJson);
+  return semver ? `${semver} · ${shaPart}` : shaPart;
+}
+
+function withVersion(base, ver) {
+  return ver ? `${base} · ${ver}` : base;
+}
+
+// Layout rows can carry long mod lists that truncate() would cut before an
+// appended version — put the version first so it stays visible.
+function versionFirst(ver, base) {
+  return ver ? `${ver} · ${base}` : base;
+}
+
 function formatAgo(ms) {
   if (!ms) return "never";
   const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
@@ -1270,7 +1302,7 @@ export default class Modman extends View {
                 .text_size(11)
                 .text_color(t.dim)
                 .truncate()
-                .child(srcText)
+                .child(withVersion(srcText, versionText(mod)))
             );
         })
       );
@@ -1352,7 +1384,7 @@ export default class Modman extends View {
                 .text_size(11)
                 .text_color(t.dim)
                 .truncate()
-                .child(mods.length > 0 ? mods.join(", ") : lay.filePath)
+                .child(versionFirst(versionText(lay), mods.length > 0 ? mods.join(", ") : lay.filePath))
             );
         })
       );
@@ -1991,6 +2023,7 @@ export default class Modman extends View {
           ? `${shortSha(meta.installedSha)} → ${shortSha(meta.remoteSha)}`
           : shortSha(meta.installedSha)
       : "untracked";
+    const semver = semverLabel(mod.modJson);
 
     const headerControls = [];
     if (mod.shipped) {
@@ -2381,6 +2414,7 @@ export default class Modman extends View {
               .text_size(11.5)
               .text_color(t.muted)
               .child(
+                (semver ? `Version: ${semver} · ` : "") +
                 `Branch: ${source.branch ?? "default"}` +
                 (source.subpath ? ` · Subpath: ${source.subpath}` : "") +
                 ` · Commit: ${shaDisplay}`
