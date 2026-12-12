@@ -14,8 +14,8 @@ Manage all installed Herdr mods and layouts from a single `840×600` overlay wit
 - **Update All & Individual Update:** Checks linked GitHub / `herdr.dev/mods` repositories (with subpath-aware checking for monorepos and a `git`-less GitHub REST API fallback), auto-checks on startup with a toggleable 1-hour cooldown, previews incoming commit summaries, and updates either a single mod (`Update` / `Sync Latest` / `Reinstall`) or everything that actually has updates in one pass — the enabled mods **and** every tracked layout with an available update or missing baseline (`Update All`).
 - **Safe Updates, Verification & Rollback:**
   - Computes SHA-256 file hashes to detect local edits before overwriting (`Force Update` option if you want to overwrite anyway).
-  - Backs up the previous version before updating and automatically runs `herdr-app check`—if validation fails, it rolls back automatically.
-  - Supports manual one-click **Rollback** to the previous backup.
+  - Stores the replaced version as a timestamped snapshot (`data/modman/backups/<name>/<ts>-<sha>/`) before every update and automatically runs `herdr-app check`—if validation fails, it rolls back to that snapshot automatically. Only the 3 most recent snapshots per mod are kept; older ones are pruned automatically.
+  - The mod detail view's **Backups** card lists that history (newest first) with one-click **Restore** and inline-confirm **Delete** — mirroring layouts — while **Rollback** in the action bar / ⋯ menu restores the newest snapshot directly. Flat backups left by older versions migrate into snapshots automatically.
 - **Enable / Disable (`Disable` ↔ `Enable`):** Moves user mods cleanly between `~/.config/herdr-app/mods/` and `~/.config/herdr-app/data/modman/disabled/`, stashing and restoring references in personal `layouts/*.json` and `keys.json` automatically (with safeguards against breaking root/sole-child layout containers). Adding a mod to the current layout reuses the placement other layouts already use for it — sidebar lists, panel stacks, block ids from its palette — instead of appending a stray column at the layout root.
 - **Delete & Self-Uninstall:** Permanently deletes a mod and its backups, with an option to also strip its blocks and keybindings from personal layouts and `keys.json`. `Modman` also supports self-uninstallation (`Uninstall Modman`)—closing the overlay automatically and preserving any disabled mods in `data/modman/disabled/` if present.
 - **Source Linking & Git Adoption:** Automatically detects `.git` repositories on existing or symlinked mods (`Adopt`), or lets you manually link any `owner/repo` (optionally with `/tree/<branch>/<subpath>`), GitHub URL, or `herdr.dev/mods/...` / `herdr.dev/layouts/...` URL — for both mods and layouts.
@@ -55,7 +55,7 @@ All metadata, disabled mod archives, and update backups live inside Herdr's stan
 
 - `~/.config/herdr-app/data/modman/state.json` — mod and layout source links, commit SHAs, file hashes, stashed layout/key references
 - `~/.config/herdr-app/data/modman/disabled/<name>/` — disabled mods
-- `~/.config/herdr-app/data/modman/backups/<name>/` — previous version snapshot created before updates
+- `~/.config/herdr-app/data/modman/backups/<name>/<ts>-<sha7>/` — timestamped snapshot of the mod version each update replaces (newest 3 kept; restorable/deletable from the mod detail's **Backups** card)
 - `~/.config/herdr-app/data/modman/backups/layouts/` — previous version snapshot of a layout JSON taken before syncing or restoring it from upstream; only the 3 most recent per layout are kept (restorable/deletable from the layout detail view)
 
 ## Publishing to Herdr Gallery

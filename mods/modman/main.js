@@ -19,6 +19,7 @@ import {
 import { discoverCommunityMods } from "./sources.js";
 import {
   LAYOUT_BACKUP_KEEP,
+  MOD_BACKUP_KEEP,
   addModToCurrentLayout,
   adoptDetectedGit,
   checkModHealth,
@@ -28,6 +29,7 @@ import {
   deleteLayout,
   deleteLayoutBackup,
   deleteMod,
+  deleteModBackup,
   enableMod,
   getAgentSyncStatus,
   installLayoutFromSource,
@@ -37,6 +39,7 @@ import {
   openFolderInOS,
   removeModFromCurrentLayout,
   restoreLayoutBackup,
+  restoreModBackup,
   rollbackMod,
   scanAllMods,
   setAgentSync,
@@ -149,6 +152,7 @@ export default class Modman extends View {
     this.confirmDeleteLayout = null; // { name, deleteOrphans, cleanKeys } | null
     this.pendingForceUpdate = null;
     this.pendingBackupDelete = null; // { layoutName, fileName } | null — inline confirm for deleting a layout backup snapshot
+    this.pendingModBackupDelete = null; // { name, key } | null — inline confirm for deleting a mod backup snapshot
     this.actionMenuOpen = false;
     this.layoutMenuOpen = false; // ⋯ action menu in the layout detail header
     this.lastCheckByMod = {};
@@ -410,6 +414,30 @@ export default class Modman extends View {
     });
   }
 
+  onRestoreModBackup(cx, mod, entry) {
+    this.runTask(cx, `Restoring ${mod.name}…`, async (cx) => {
+      const res = await restoreModBackup(mod.name, entry, this.state);
+      this.pendingModBackupDelete = null;
+      await this.reload();
+      const shaNote = entry?.sha ? ` (${shortSha(entry.sha)})` : "";
+      this.statusMessage = {
+        level: res.ok ? "success" : "warning",
+        text: res.ok
+          ? `Restored "${mod.name}" from backup${shaNote}.`
+          : `Restored "${mod.name}", check warning: ${res.health.output}`,
+      };
+    });
+  }
+
+  onDeleteModBackup(cx, mod, entry) {
+    this.runTask(cx, "Deleting backup…", async (cx) => {
+      await deleteModBackup(mod.name, entry);
+      this.pendingModBackupDelete = null;
+      await this.reload();
+      this.statusMessage = { level: "info", text: `Deleted a backup of "${mod.name}".` };
+    });
+  }
+
   onToggleEnabled(cx, mod) {
     // Membership toggle: ON = referenced by the current layout. Enabling a
     // globally disabled mod restores its files first, then adds it to the
@@ -627,6 +655,66 @@ export default class Modman extends View {
       .items_center()
       .child(div().flex_none().text_size(11).text_color(t.muted).child(label))
       .when(backup.corrupt, (el) => el.child(this.badge(t, "Corrupt", t.ansi3 ?? t.done)))
+      .child(div().flex_1().min_w(0))
+      .children(controls);
+  }
+
+  // One row in the mod detail's Backups card — mirrors renderBackupRow for layouts.
+  renderModBackupRow(t, mod, entry) {
+    const key = entry.dirName ?? "__legacy__";
+    const pending =
+      this.pendingModBackupDelete?.name === mod.name &&
+      this.pendingModBackupDelete?.key === key;
+    const when = new Date(entry.ts);
+    const label = !entry.ts || Number.isNaN(when.getTime())
+      ? "Previous version"
+      : `${when.toLocaleDateString()} · ${when.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+    // Snapshot dirs carry a 7-hex label (the backed-up version's short SHA);
+    // legacy/local entries show no SHA chip.
+    const shaText = entry.kind === "snapshot" && /^[0-9a-f]{7}$/.test(entry.label) ? entry.label : null;
+    const controls = pending
+      ? [
+        div().text_size(11).text_color(t.muted).child("Delete this backup?"),
+        this.btn(t, `mm-mod-bk-cancel-${key}`, "Cancel", (_e, cx) => {
+          this.pendingModBackupDelete = null;
+          cx.notify();
+        }),
+        this.btn(
+          t,
+          `mm-mod-bk-confirm-${key}`,
+          "Delete",
+          (_e, cx) => this.onDeleteModBackup(cx, mod, entry),
+          { danger: true, disabled: this.busy }
+        ),
+      ]
+      : [
+        this.btn(
+          t,
+          `mm-mod-bk-restore-${key}`,
+          "Restore",
+          (_e, cx) => this.onRestoreModBackup(cx, mod, entry),
+          {
+            disabled: this.busy,
+            tooltip: "Replace the installed mod files with this snapshot (no undo)",
+          }
+        ),
+        this.btn(
+          t,
+          `mm-mod-bk-delete-${key}`,
+          "Delete",
+          (_e, cx) => {
+            this.pendingModBackupDelete = { name: mod.name, key };
+            cx.notify();
+          },
+          { disabled: this.busy }
+        ),
+      ];
+    return h_flex()
+      .id(`mm-mod-backup-${key}`)
+      .gap(8)
+      .items_center()
+      .child(div().flex_none().text_size(11).text_color(t.muted).child(label))
+      .when(Boolean(shaText), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(`@ ${shaText}`)))
       .child(div().flex_1().min_w(0))
       .children(controls);
   }
@@ -1792,6 +1880,8 @@ export default class Modman extends View {
         h_flex()
           .gap(6)
           .items_center()
+          // Long mod lists wrap onto further lines instead of overflowing the card.
+          .flex_wrap()
           .child(div().flex_none().text_size(11).text_color(t.dim).child("Mods:"))
           .children(
             mods.map((mn) => {
@@ -2087,7 +2177,7 @@ export default class Modman extends View {
           group1.push(
             this.menuItem(t, "mm-menu-rollback", "Rollback", (_e, cx) => this.onRollback(cx, mod), {
               disabled: this.busy,
-              rightText: shortSha(meta?.backupSha),
+              rightText: shortSha(mod.backups?.[0]?.sha ?? meta?.backupSha),
             })
           );
         }
@@ -2514,6 +2604,24 @@ export default class Modman extends View {
               .child(div().flex_none().text_color(t.accent).child(c.sha))
               .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(c.message))
           )
+        )
+      );
+    }
+
+    // Mod backup snapshots (taken before each update) — list, restore, delete.
+    const modBackups = Array.isArray(mod.backups) ? mod.backups : [];
+    if (!mod.shipped && mod.enabled && !mod.isSymlink && modBackups.length > 0) {
+      cards.push(
+        this.renderSectionCard(
+          t,
+          "Backups",
+          [
+            div()
+              .text_size(10.5)
+              .text_color(t.dim)
+              .child(`Snapshots taken before each update · keeping the ${MOD_BACKUP_KEEP} most recent`),
+            ...modBackups.map((b) => this.renderModBackupRow(t, mod, b)),
+          ].filter(Boolean)
         )
       );
     }

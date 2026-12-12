@@ -3,14 +3,12 @@ import { appHome, exec, home, notify, readTextFile, run, shared } from "herdr";
 import {
   atomicSwapDir,
   backupsRoot,
-  backupModDir,
   cleanupTmpDir,
   copyDirRecursive,
   dataRoot,
   defaultSettings,
   diffHashes,
   disabledRoot,
-  hasBackupDir,
   hashDirectory,
   isSymlinkPath,
   joinPath,
@@ -20,7 +18,6 @@ import {
   readJsonFile,
   readSymlinkTarget,
   removeDirRecursive,
-  restoreBackupDir,
   saveState,
   tmpRoot,
   writeJsonFile,
@@ -748,7 +745,9 @@ export async function scanAllMods(stateInput = null) {
       detectedGit = await detectGitSource(entry.path);
     }
 
-    const hasBackup = !shipped ? await hasBackupDir(entry.name) : false;
+    // Backup history for the detail view's Backups card; also drives hasBackup.
+    const backupList = !shipped ? await listModBackups(entry.name, meta?.backupAt ?? null) : [];
+    const hasBackup = backupList.length > 0;
     const needsSync = Boolean(meta?.source && !meta?.installedSha && meta?.remoteSha);
     const hasUpdate = Boolean(
       meta?.source &&
@@ -773,6 +772,7 @@ export async function scanAllMods(stateInput = null) {
       locallyModified,
       modifiedFiles,
       hasBackup,
+      backups: backupList,
       needsSync,
       hasUpdate,
       references: {
@@ -1204,7 +1204,13 @@ export async function updateMod(name, state, { force = false } = {}) {
       lastError: null,
     };
 
-    await backupModDir(name);
+    // Save the version being replaced as a timestamped snapshot (the detail
+    // view's Backups card shows this history). Also migrates any flat legacy
+    // backup and prunes old snapshots.
+    const snapshot = await createModBackup(name, { sha: previousSha, legacyTs: meta.backupAt ?? null });
+    if (!snapshot) {
+      throw new Error(`Could not back up "${name}" before updating.`);
+    }
 
     if (name === SELF_MOD_NAME) {
       // Stage files outside mods/modman, save state & clean cloneDir BEFORE swapping,
@@ -1245,11 +1251,25 @@ export async function updateMod(name, state, { force = false } = {}) {
 
     const health = await checkModHealth(modDir);
     if (!health.ok) {
-      await restoreBackupDir(name);
+      // Roll back to the snapshot taken just above — silently, because the
+      // tracking meta was not saved yet and still describes the pre-update
+      // version that these restored files match.
+      let rolledBack = false;
+      try {
+        const newest = (await listModBackups(name)).find((b) => b.kind === "snapshot");
+        if (newest) {
+          await removeDirRecursive(modDir);
+          await copyDirRecursive(joinPath(backupsRoot(), name, newest.dirName), modDir, { skipIgnored: true });
+          rolledBack = true;
+        }
+      } catch {
+        // Keep the broken state and report it — a second failure here must
+        // not mask the original health-check error.
+      }
       return {
         ok: false,
-        rolledBack: true,
-        error: `Update failed herdr-app check and was rolled back:\n${health.output}`,
+        rolledBack,
+        error: `Update failed herdr-app check${rolledBack ? " and was rolled back" : ""}:\n${health.output}`,
       };
     }
 
@@ -1311,69 +1331,421 @@ export async function updateAllMods(modList, state, onProgress = null) {
   return { updated, skippedModified, failed };
 }
 
-export async function rollbackMod(name, state) {
+// ── Mod backup snapshots: backups/<modName>/<ts>-<label>/ ──
+// Every update stores the version it replaces as a timestamped snapshot dir
+// (label = short SHA of that version, or "local" when unknown), mirroring the
+// layout snapshot scheme. Retention keeps only the newest MOD_BACKUP_KEEP per
+// mod; the detail view's Backups card lists them with restore/delete actions.
+// Before this scheme existed, a single flat copy of the previous version sat
+// directly under backups/<modName>/ — those are still listed as "legacy"
+// entries and migrated into snapshot dirs on the next backup, so both shapes
+// stay readable in the meantime.
+
+export const MOD_BACKUP_KEEP = 3;
+
+const MOD_SNAPSHOT_LABEL_RE = /^(?:[0-9a-f]{7}|legacy|local)$/;
+
+/** @param {string} name Mod name. */
+function modBackupRoot(name) {
+  return joinPath(backupsRoot(), name);
+}
+
+/**
+ * Parses a snapshot directory name into its parts.
+ * @param {string} dirName Example: "1730000000000-abc1234".
+ * @returns {{ dirName: string, ts: number, label: string } | null}
+ */
+export function parseModBackupDir(dirName) {
+  const name = String(dirName ?? "");
+  const match = name.match(/^(\d+)-(.+)$/);
+  if (!match) return null;
+  const ts = Number(match[1]);
+  const label = match[2];
+  if (!Number.isFinite(ts) || !MOD_SNAPSHOT_LABEL_RE.test(label)) return null;
+  return { dirName: name, ts, label };
+}
+
+// Newest "-legacy" migration dir under a mod's backup root, or null.
+/** @param {string} root Backup root directory. */
+async function findLegacySnapshotDir(root) {
+  let entries;
+  try {
+    entries = await fs.readdir(root, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const legacyDirs = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const parsed = parseModBackupDir(entry.name);
+    if (parsed && parsed.label === "legacy") legacyDirs.push(parsed);
+  }
+  if (legacyDirs.length === 0) return null;
+  legacyDirs.sort((a, b) => b.ts - a.ts);
+  return legacyDirs[0].dirName;
+}
+
+// Moves flat (pre-scheme) backup content into one "<ts>-legacy" snapshot dir so
+// every backup shares the same shape. Per-entry `mv` (the same primitive
+// writeFileAtomic uses) keeps each move atomic; where no POSIX mv exists — e.g.
+// Windows shells — entries simply stay flat, and restore copies them into a
+// staging dir instead, so nothing is lost either way.
+/**
+ * @param {string} name Mod name.
+ * @param {?number} [legacyTs] Timestamp hint for the migrated dir name.
+ */
+async function migrateFlatModBackup(name, legacyTs = null) {
+  const root = modBackupRoot(name);
+  let entries;
+  try {
+    entries = await fs.readdir(root, { withFileTypes: true });
+  } catch {
+    return null; // No backup dir at all.
+  }
+  const flatEntries = entries.filter(
+    (entry) => !(entry.isDirectory() && parseModBackupDir(entry.name)),
+  );
+  if (flatEntries.length === 0) return null;
+
+  let ts = Number.isFinite(legacyTs) && legacyTs > 0 ? Math.floor(legacyTs) : Date.now();
+  let dirName = `${ts}-legacy`;
+  while (await fs.exists(joinPath(root, dirName)).catch(() => false)) {
+    ts += 1;
+    dirName = `${ts}-legacy`;
+  }
+  const destDir = joinPath(root, dirName);
+  await fs.mkdir(destDir, { recursive: true });
+
+  let moved = 0;
+  for (const entry of flatEntries) {
+    try {
+      const r = await exec("mv", [joinPath(root, entry.name), joinPath(destDir, entry.name)], { timeout: 10_000 });
+      if (r.code !== 0) throw new Error(r.stderr || `mv exited with code ${r.code}`);
+      moved += 1;
+    } catch {
+      // Leave this entry flat — it stays listable/deletable, and restore falls
+      // back to copying it into a staging dir.
+    }
+  }
+  if (moved === 0) {
+    // Nothing could be moved — drop the empty dir so it never shows up as a
+    // phantom "-legacy" snapshot; restore materializes the flat content instead.
+    await fs.rmdir(destDir).catch(() => {});
+    return null;
+  }
+  return { dirName, ts, moved };
+}
+
+/**
+ * All backup entries for one mod, newest first: timestamped snapshot dirs plus
+ * (until migrated) a single synthetic "legacy" entry covering flat content.
+ * @param {string} name Mod name.
+ * @param {?number} [fallbackTs] Timestamp hint for the legacy entry (meta.backupAt).
+ * @returns {Promise<Array<{ kind: "snapshot" | "legacy", dirName: string | null, ts: number, sha: string | null, label: string }>>}
+ */
+export async function listModBackups(name, fallbackTs = null) {
+  const root = modBackupRoot(name);
+  let entries;
+  try {
+    entries = await fs.readdir(root, { withFileTypes: true });
+  } catch {
+    return []; // No backup dir yet.
+  }
+  /** @type {Array<{ kind: "snapshot" | "legacy", dirName: string | null, ts: number, sha: string | null, label: string }>} */
+  const out = [];
+  let hasFlatContent = false;
+  for (const entry of entries) {
+    if (!entry.isDirectory()) {
+      hasFlatContent = true;
+      continue;
+    }
+    const parsed = parseModBackupDir(entry.name);
+    if (!parsed) {
+      hasFlatContent = true; // Unexpected dir — treat as legacy content.
+      continue;
+    }
+    let sha = null;
+    const marker = await readJsonFile(joinPath(root, entry.name, ".modman-snapshot.json"), null);
+    if (marker && typeof marker.sha === "string" && /^[0-9a-f]{40}$/i.test(marker.sha.trim())) {
+      sha = marker.sha.trim().toLowerCase();
+    }
+    out.push({ kind: "snapshot", dirName: entry.name, ts: parsed.ts, sha, label: parsed.label });
+  }
+  if (hasFlatContent) {
+    out.push({
+      kind: "legacy",
+      dirName: null,
+      ts: Number.isFinite(fallbackTs) && fallbackTs > 0 ? Math.floor(fallbackTs) : 0,
+      sha: null,
+      label: "legacy",
+    });
+  }
+  out.sort((a, b) => b.ts - a.ts || String(a.dirName ?? "").localeCompare(String(b.dirName ?? "")));
+  return out;
+}
+
+// Removes all but the newest `keep` snapshot dirs of one mod. Flat legacy
+// content is never pruned — only explicitly deleted by the user.
+export async function pruneModBackups(name, keep = MOD_BACKUP_KEEP) {
+  const root = modBackupRoot(name);
+  let entries;
+  try {
+    entries = await fs.readdir(root, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  const snapshots = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const parsed = parseModBackupDir(entry.name);
+    if (parsed) snapshots.push(parsed);
+  }
+  snapshots.sort((a, b) => b.ts - a.ts || a.dirName.localeCompare(b.dirName));
+  let removed = 0;
+  for (const stale of snapshots.slice(keep)) {
+    await removeDirRecursive(joinPath(root, stale.dirName)).catch(() => {});
+    removed += 1;
+  }
+  return removed;
+}
+
+/**
+ * Saves the currently installed mod as a new backup snapshot. Called before
+ * every update (with the SHA of the version being replaced) — also migrates
+ * flat legacy backups and prunes old snapshots. Returns the created entry, or
+ * null when there is nothing to back up.
+ * @param {string} name Mod name.
+ * @param {{ sha?: string | null, legacyTs?: number | null }} [options] Full SHA of the version being backed up + timestamp hint for legacy migration.
+ */
+export async function createModBackup(name, { sha = null, legacyTs = null } = {}) {
+  const srcDir = joinPath(appHome(), "mods", name);
+  if (!(await fs.exists(srcDir).catch(() => false))) return null;
+
+  const root = modBackupRoot(name);
+  await fs.mkdir(root, { recursive: true });
+  try {
+    await migrateFlatModBackup(name, legacyTs);
+  } catch {
+    // Migration is best-effort; flat content stays readable as-is.
+  }
+
+  let ts = Date.now();
+  const fullSha = typeof sha === "string" && /^[0-9a-f]{40}$/i.test(sha.trim()) ? sha.trim().toLowerCase() : null;
+  const label = fullSha ? fullSha.slice(0, 7) : "local";
+  let dirName = `${ts}-${label}`;
+  while (await fs.exists(joinPath(root, dirName)).catch(() => false)) {
+    ts += 1;
+    dirName = `${ts}-${label}`;
+  }
+
+  const destDir = joinPath(root, dirName);
+  await copyDirRecursive(srcDir, destDir, { skipIgnored: true });
+  // Sidecar so restores recover the full SHA (the dir name keeps only 7 chars).
+  await writeJsonFile(joinPath(destDir, ".modman-snapshot.json"), { ts, sha: fullSha, label }).catch(() => {});
+  await pruneModBackups(name).catch(() => {});
+  return { kind: "snapshot", dirName, ts, sha: fullSha, label };
+}
+
+// Resolves the directory whose content must replace the live mod for an entry.
+// Returns { dir, temp }: `temp` marks a staging copy the caller must remove.
+/**
+ * @param {string} name Mod name.
+ * @param {{ kind: string, dirName?: string | null, sha?: string | null }} entry Backup entry from listModBackups.
+ */
+async function resolveBackupSourceDir(name, entry) {
+  const root = modBackupRoot(name);
+  if (entry.kind === "snapshot") {
+    const parsed = parseModBackupDir(entry.dirName);
+    if (!parsed || parsed.dirName !== String(entry.dirName ?? "")) {
+      throw new Error(`"${entry.dirName}" is not a backup of "${name}".`);
+    }
+    const dir = joinPath(root, parsed.dirName);
+    if (!(await fs.exists(dir).catch(() => false))) {
+      throw new Error(`Backup no longer exists: ${parsed.dirName}`);
+    }
+    return { dir, temp: false };
+  }
+  // Legacy flat backup: prefer an already-migrated "-legacy" dir; migrate now
+  // otherwise, so the restore works from a single directory.
+  let legacyDir = await findLegacySnapshotDir(root);
+  if (!legacyDir) {
+    try {
+      await migrateFlatModBackup(name, entry.ts || null);
+    } catch { /* handled below */ }
+    legacyDir = await findLegacySnapshotDir(root);
+  }
+  if (legacyDir) return { dir: joinPath(root, legacyDir), temp: false };
+
+  // Migration produced no dir (no POSIX `mv` available): copy the flat entries
+  // into a staging dir so restore still works from one place. readFile+writeFile
+  // rather than fs.copyFile — the runtime's fs surface has no copy API.
+  let entries;
+  try {
+    entries = await fs.readdir(root, { withFileTypes: true });
+  } catch {
+    throw new Error(`No backup found for "${name}".`);
+  }
+  const flatEntries = entries.filter((e) => !(e.isDirectory() && parseModBackupDir(e.name)));
+  if (flatEntries.length === 0) {
+    throw new Error(`No backup found for "${name}".`);
+  }
+  const stageDir = joinPath(tmpRoot(), `legacy-src-${Date.now()}`);
+  await fs.mkdir(stageDir, { recursive: true });
+  for (const e of flatEntries) {
+    const src = joinPath(root, e.name);
+    if (e.isDirectory()) {
+      await copyDirRecursive(src, joinPath(stageDir, e.name), { skipIgnored: true });
+    } else {
+      await fs.writeFile(joinPath(stageDir, e.name), await fs.readFile(src));
+    }
+  }
+  return { dir: stageDir, temp: true };
+}
+
+/**
+ * @param {{ kind?: string, sha?: string | null } | null} [entry] Backup entry being restored.
+ * @param {Record<string, any>} [meta] Current tracking meta for the mod.
+ */
+function restoredShaFor(entry, meta) {
+  if (entry?.kind === "snapshot" && entry.sha) return entry.sha;
+  // Legacy entries predate per-snapshot SHA tracking — fall back to the last
+  // recorded values.
+  return meta?.backupSha ?? meta?.installedSha ?? null;
+}
+
+/**
+ * Restores a backup entry over the installed mod files and updates the
+ * tracking state. For Modman itself, the swap goes through staging + atomic
+ * move so hot-reload cannot interrupt mid-write.
+ * @param {string} name Mod name.
+ * @param {{ kind: string, dirName?: string | null, sha?: string | null }} entry Backup entry from listModBackups.
+ * @param {{ mods?: Record<string, any> }} state Modman state (mutated).
+ */
+export async function restoreModBackup(name, entry, state) {
   const { shippedMods } = await readShippedRegistry();
   if (shippedMods.has(name)) {
     throw new Error(`"${name}" is a shipped Herdr mod.`);
   }
   const modDir = joinPath(appHome(), "mods", name);
   if (await isSymlinkPath(modDir)) {
-    throw new Error(`Cannot roll back symlinked mod "${name}".`);
+    throw new Error(`Cannot restore a backup into symlinked mod "${name}".`);
   }
+  if (!entry || (entry.kind !== "snapshot" && entry.kind !== "legacy")) {
+    throw new Error("Unknown backup entry.");
+  }
+  const { dir: srcDir, temp } = await resolveBackupSourceDir(name, entry);
+  const meta = state?.mods?.[name] ?? {};
 
-  const meta = state.mods?.[name] ?? {};
-  if (name === SELF_MOD_NAME) {
-    const backupDir = joinPath(backupsRoot(), name);
-    if (!(await fs.exists(backupDir))) {
-      throw new Error(`No backup found for "${name}"`);
+  try {
+    if (name === SELF_MOD_NAME) {
+      // Stage outside mods/modman: writing there triggers hot-reload and cancels this task.
+      const health = await checkModHealth(srcDir);
+      const hashed = await hashDirectory(srcDir);
+      const stageDir = joinPath(tmpRoot(), `stage-rb-${Date.now()}`);
+      await copyDirRecursive(srcDir, stageDir, { skipIgnored: true });
+
+      state.mods[name] = {
+        ...meta,
+        installedSha: restoredShaFor(entry, meta),
+        hashes: hashed,
+        lastError: health.ok ? null : health.output,
+      };
+      await saveState(state);
+      notify({
+        title: `Restored ${name}`,
+        body: entry.sha ? `From backup ${entry.sha.slice(0, 7)}` : "From previous-version backup",
+        level: health.ok ? "info" : "warning",
+      });
+
+      try {
+        await atomicSwapDir(stageDir, modDir);
+      } catch (err) {
+        state.mods[name] = meta;
+        await saveState(state).catch((e) =>
+          notify({ title: "Modman", body: `Failed to persist rollback state for ${name}: ${e?.message ?? e}`, level: "error" })
+        );
+        await removeDirRecursive(stageDir).catch(() => {});
+        throw err;
+      }
+      return { ok: health.ok, health };
     }
-    const health = await checkModHealth(backupDir);
-    const hashed = await hashDirectory(backupDir);
-    const stageDir = joinPath(tmpRoot(), `stage-rb-${Date.now()}`);
-    await copyDirRecursive(backupDir, stageDir, { skipIgnored: true });
 
+    await removeDirRecursive(modDir);
+    await copyDirRecursive(srcDir, modDir, { skipIgnored: true });
+    const health = await checkModHealth(modDir);
+    const hashed = await hashDirectory(modDir);
     state.mods[name] = {
       ...meta,
-      installedSha: meta.backupSha ?? meta.installedSha ?? null,
+      installedSha: restoredShaFor(entry, meta),
       hashes: hashed,
       lastError: health.ok ? null : health.output,
     };
     await saveState(state);
     notify({
-      title: `Rolled back ${name}`,
-      body: meta.backupSha ? `Restored ${meta.backupSha.slice(0, 7)}` : "Restored previous backup",
+      title: `Restored ${name}`,
+      body: entry.sha ? `From backup ${entry.sha.slice(0, 7)}` : "From previous-version backup",
       level: health.ok ? "info" : "warning",
     });
-
-    try {
-      await atomicSwapDir(stageDir, modDir);
-    } catch (err) {
-      state.mods[name] = meta;
-      await saveState(state).catch((e) =>
-        notify({ title: "Modman", body: `Failed to persist rollback state for ${name}: ${e?.message ?? e}`, level: "error" })
-      );
-      await removeDirRecursive(stageDir).catch(() => {});
-      throw err;
-    }
     return { ok: health.ok, health };
+  } finally {
+    // Staging copies made for unmigratable flat backups are scratch space.
+    if (temp) await removeDirRecursive(srcDir).catch(() => {});
   }
+}
 
-  await restoreBackupDir(name);
-  const health = await checkModHealth(modDir);
-  const hashed = await hashDirectory(modDir);
-  state.mods[name] = {
-    ...meta,
-    installedSha: meta.backupSha ?? meta.installedSha ?? null,
-    hashes: hashed,
-    lastError: health.ok ? null : health.output,
-  };
-  await saveState(state);
-  notify({
-    title: `Rolled back ${name}`,
-    body: meta.backupSha ? `Restored ${meta.backupSha.slice(0, 7)}` : "Restored previous backup",
-    level: health.ok ? "info" : "warning",
-  });
-  return { ok: health.ok, health };
+/**
+ * Deletes one backup entry (a snapshot dir, or the flat legacy content).
+ * @param {string} name Mod name.
+ * @param {{ kind: string, dirName?: string | null }} entry Backup entry from listModBackups.
+ */
+export async function deleteModBackup(name, entry) {
+  if (!entry || (entry.kind !== "snapshot" && entry.kind !== "legacy")) {
+    throw new Error("Unknown backup entry.");
+  }
+  const root = modBackupRoot(name);
+  if (entry.kind === "snapshot") {
+    const parsed = parseModBackupDir(entry.dirName);
+    if (!parsed || parsed.dirName !== String(entry.dirName ?? "")) {
+      throw new Error(`"${entry.dirName}" is not a backup of "${name}".`);
+    }
+    await removeDirRecursive(joinPath(root, parsed.dirName));
+    return true;
+  }
+  // Legacy: delete the migrated dir if present, otherwise the flat entries.
+  const legacyDir = await findLegacySnapshotDir(root);
+  if (legacyDir) {
+    await removeDirRecursive(joinPath(root, legacyDir));
+    return true;
+  }
+  let entries;
+  try {
+    entries = await fs.readdir(root, { withFileTypes: true });
+  } catch {
+    throw new Error(`No backup found for "${name}".`);
+  }
+  const flatEntries = entries.filter((e) => !(e.isDirectory() && parseModBackupDir(e.name)));
+  if (flatEntries.length === 0) {
+    throw new Error(`No backup found for "${name}".`);
+  }
+  for (const e of flatEntries) {
+    const target = joinPath(root, e.name);
+    if (e.isDirectory()) await removeDirRecursive(target).catch(() => {});
+    else await fs.unlink(target).catch(() => {});
+  }
+  return true;
+}
+
+/**
+ * Rolls a mod back to its newest backup entry (context-menu Rollback action).
+ * @param {string} name Mod name.
+ * @param {{ mods?: Record<string, any> }} state Modman state (mutated).
+ */
+export async function rollbackMod(name, state) {
+  const backups = await listModBackups(name, state?.mods?.[name]?.backupAt ?? null);
+  if (backups.length === 0) {
+    throw new Error(`No backup found for "${name}"`);
+  }
+  return restoreModBackup(name, backups[0], state);
 }
 
 export async function disableMod(name, state) {

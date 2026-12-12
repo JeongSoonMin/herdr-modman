@@ -5,6 +5,7 @@ import { appHome, exec, readTextFile, window } from "herdr";
 export const IGNORED_NAMES = new Set([
   ".git",
   ".modman.json",
+  ".modman-snapshot.json",
   "node_modules",
   "jsconfig.json",
   "gpui-kit.d.ts",
@@ -273,33 +274,6 @@ export async function saveState(state) {
     },
   };
   await writeFileAtomic(statePath(), `${JSON.stringify(payload, null, 2)}\n`);
-}
-
-export async function hasBackupDir(name) {
-  return fs.exists(joinPath(backupsRoot(), name)).catch(() => false);
-}
-
-export async function backupModDir(name) {
-  const src = joinPath(appHome(), "mods", name);
-  const dest = joinPath(backupsRoot(), name);
-  if (!(await fs.exists(src))) {
-    throw new Error(`Mod folder not found for backup: ${src}`);
-  }
-  await fs.mkdir(backupsRoot(), { recursive: true });
-  await removeDirRecursive(dest);
-  await copyDirRecursive(src, dest, { skipIgnored: true });
-  return dest;
-}
-
-export async function restoreBackupDir(name) {
-  const src = joinPath(backupsRoot(), name);
-  const dest = joinPath(appHome(), "mods", name);
-  if (!(await fs.exists(src))) {
-    throw new Error(`No backup found for "${name}"`);
-  }
-  await removeDirRecursive(dest);
-  await copyDirRecursive(src, dest, { skipIgnored: true });
-  return dest;
 }
 
 export async function cleanupTmpDir() {
