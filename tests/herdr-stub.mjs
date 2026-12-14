@@ -9,7 +9,14 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
+// Test-only fault injection: command names that exec() refuses to run, simulating
+// missing binaries without emptying PATH (which would also break the swap shell).
+export const failCommands = new Set();
+
 export async function exec(cmd, args = [], opts = {}) {
+  if (failCommands.has(cmd)) {
+    return { code: 127, stdout: "", stderr: `${cmd}: command not found (injected)` };
+  }
   try {
     const { stdout, stderr } = await execFileAsync(cmd, args, opts);
     return { code: 0, stdout, stderr };

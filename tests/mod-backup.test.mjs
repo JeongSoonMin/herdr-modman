@@ -203,25 +203,53 @@ test("rollbackMod throws without backups and restores the newest entry otherwise
 });
 
 test("restoreModBackup copies flat legacy content when no mv is available", async () => {
-  // Simulates environments without a POSIX mv (Windows shells): migration can't
-  // run, so restore must copy the flat entries into a staging dir instead.
+  // Simulates a host where POSIX `mv` cannot run (but sh can): migration's direct
+  // exec("mv") fails, so restore must copy the flat entries into a staging dir instead.
   const root = backupRoot("bk-flat-nowhere");
   await fs.mkdir(root, { recursive: true });
   await fs.writeFile(join(root, "main.js"), "// flat\n");
   await writeModFiles("bk-flat-nowhere", { "main.js": "// live\n" });
 
-  const prevPath = process.env.PATH;
-  process.env.PATH = ""; // execFile can no longer resolve mv/test/herdr-app
+  // Injected per-command: the final atomicSwapDir still resolves real mv inside sh.
+  stub.failCommands.add("mv");
   try {
     const list = await ops.listModBackups("bk-flat-nowhere");
     assert.equal(list[0].kind, "legacy");
     await ops.restoreModBackup("bk-flat-nowhere", list[0], { mods: {} });
     assert.equal(await readModFile("bk-flat-nowhere", "main.js"), "// flat\n");
   } finally {
-    process.env.PATH = prevPath;
+    stub.failCommands.delete("mv");
   }
 
-  // The staging copy is cleaned up afterwards.
+  // The staging copies are cleaned up afterwards.
+  const tmpDir = join(appHome(), "data", "modman", "tmp");
+  assert.deepEqual(await fs.readdir(tmpDir).catch(() => []), []);
+});
+
+test("restoreModBackup aborts without touching live files when no swap shell exists", async () => {
+  // The staged copy happens before any deletion, so an unusable swap must reject
+  // while the live mod stays intact — never a half-deleted directory.
+  const root = backupRoot("bk-noshell");
+  await fs.mkdir(root, { recursive: true });
+  await fs.writeFile(join(root, "main.js"), "// flat\n");
+  await writeModFiles("bk-noshell", { "main.js": "// live\n" });
+
+  stub.failCommands.add("mv");
+  stub.failCommands.add("sh"); // atomicSwapDir's POSIX branch cannot run at all
+  stub.failCommands.add("powershell"); // ...nor its Windows branch
+  try {
+    const list = await ops.listModBackups("bk-noshell");
+    await assert.rejects(
+      () => ops.restoreModBackup("bk-noshell", list[0], { mods: {} }),
+      /command not found/,
+    );
+    assert.equal(await readModFile("bk-noshell", "main.js"), "// live\n"); // untouched
+  } finally {
+    stub.failCommands.delete("mv");
+    stub.failCommands.delete("sh");
+    stub.failCommands.delete("powershell");
+  }
+
   const tmpDir = join(appHome(), "data", "modman", "tmp");
   assert.deepEqual(await fs.readdir(tmpDir).catch(() => []), []);
 });

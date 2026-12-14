@@ -861,7 +861,8 @@ export async function scanAllMods(stateInput = null) {
       orphanMods,
       keyCount,
       meta: lmeta && lmeta.source ? lmeta : null,
-      hasUpdate: Boolean(lmeta?.source && lmeta.installedSha && lmeta.remoteSha && lmeta.remoteSha !== lmeta.installedSha),
+      // Case-normalized like the mod-level hasUpdate above — sha casing varies by source.
+      hasUpdate: Boolean(lmeta?.source && lmeta.installedSha && lmeta.remoteSha && lmeta.remoteSha.toLowerCase() !== lmeta.installedSha.toLowerCase()),
       needsSync: Boolean(lmeta?.source && !lmeta.installedSha),
       backups: backupsByLayout.get(lay.name) ?? [],
     });
@@ -915,7 +916,7 @@ export async function linkModSource(name, rawInput, state) {
   ]);
 
   const installedSha = gitInfo?.sha ?? null;
-  const hasUpdate = Boolean(installedSha && remote.remoteSha && installedSha !== remote.remoteSha);
+  const hasUpdate = Boolean(installedSha && remote.remoteSha && installedSha.toLowerCase() !== remote.remoteSha.toLowerCase());
   const commits = hasUpdate ? (await checkRemoteUpdate(source, installedSha)).commits : [];
 
   state.mods[name] = {
@@ -1247,8 +1248,16 @@ export async function updateMod(name, state, { force = false } = {}) {
       };
     }
 
-    await removeDirRecursive(modDir);
-    await copyDirRecursive(chosen.absPath, modDir, { skipIgnored: true });
+    // Stage the new files OUTSIDE mods/ first, then swap atomically — a failed
+    // copy must never leave the live mod half-deleted (the self-mod path above does this).
+    const stageDir = joinPath(tmpRoot(), `stage-${Date.now()}`);
+    try {
+      await copyDirRecursive(chosen.absPath, stageDir, { skipIgnored: true });
+      await atomicSwapDir(stageDir, modDir);
+    } catch (err) {
+      await removeDirRecursive(stageDir).catch(() => {});
+      throw err;
+    }
 
     const health = await checkModHealth(modDir);
     if (!health.ok) {
@@ -1671,8 +1680,15 @@ export async function restoreModBackup(name, entry, state) {
       return { ok: health.ok, health };
     }
 
-    await removeDirRecursive(modDir);
-    await copyDirRecursive(srcDir, modDir, { skipIgnored: true });
+    // Stage outside mods/ and swap atomically — same guarantee as the self-mod path above.
+    const stageDir = joinPath(tmpRoot(), `stage-rb-${Date.now()}`);
+    try {
+      await copyDirRecursive(srcDir, stageDir, { skipIgnored: true });
+      await atomicSwapDir(stageDir, modDir);
+    } catch (err) {
+      await removeDirRecursive(stageDir).catch(() => {});
+      throw err;
+    }
     const health = await checkModHealth(modDir);
     const hashed = await hashDirectory(modDir);
     state.mods[name] = {
@@ -2378,6 +2394,26 @@ async function ensureLayoutBackupDir() {
   return dir;
 }
 
+// fs/promises read with no size cap that distinguishes "absent" from "unreadable":
+// a snapshot source must never silently degrade to null on a real I/O failure or an
+// oversized file — that would skip the backup and let the overwrite proceed unbacked.
+/**
+ * @param {string} filePath Path to read the snapshot source from.
+ * @returns {Promise<string | null>} File text, or null when genuinely absent (ENOENT);
+ *   throws on any other read failure so callers abort before making changes.
+ */
+async function readSnapshotText(filePath) {
+  try {
+    return await fs.readFile(filePath, "utf8");
+  } catch (err) {
+    const code = typeof err === "object" && err !== null ? /** @type {{ code?: unknown }} */ (err).code : undefined;
+    if (code === "ENOENT") return null;
+    throw new Error(
+      `Could not read ${filePath} for backup (${err instanceof Error ? err.message : String(err)}) — aborting without changes.`
+    );
+  }
+}
+
 // Resolves a backup file name to its owning layout via longest-prefix match
 // against known layout names, so hyphenated siblings ("tabs" vs "tabs-graph")
 // are never misattributed. The remainder after the prefix must be
@@ -2532,7 +2568,7 @@ export async function restoreLayoutBackup(layoutName, fileName, state) {
   }
 
   // Snapshot the current live file first so this restore can be undone.
-  const oldText = await readTextFile(layout.filePath).catch(() => null);
+  const oldText = await readSnapshotText(layout.filePath);
   if (oldText != null) {
     let oldParsed = null;
     try {
@@ -2633,7 +2669,7 @@ export async function syncLayoutSource(name, state) {
 
   // Back up the current file, then replace it. Retention keeps only the newest
   // LAYOUT_BACKUP_KEEP snapshots per layout.
-  const oldText = await readTextFile(filePath).catch(() => null);
+  const oldText = await readSnapshotText(filePath);
   if (oldText != null) {
     let oldParsed = null;
     try {
