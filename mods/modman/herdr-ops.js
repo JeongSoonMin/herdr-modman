@@ -20,6 +20,7 @@ import {
   removeDirRecursive,
   saveState,
   tmpRoot,
+  updateJsonFileCas,
   writeJsonFile,
 } from "./store.js";
 export { cleanupTmpDir, openFolderInOS };
@@ -1067,13 +1068,13 @@ export async function installModFromSource(
     if (mergeKeys && inspection.keysJsonPath) {
       const repoKeys = await readJsonFile(inspection.keysJsonPath, null);
       if (repoKeys && typeof repoKeys === "object") {
+        // CAS commit — keys.json is user-editable; a concurrent edit must not be clobbered.
         const currentKeysPath = joinPath(appHome(), "keys.json");
-        const currentKeys = await readJsonFile(currentKeysPath, {});
-        const merged = restoreModKeys(currentKeys, repoKeys);
-        keyConflicts = merged.skippedConflicts;
-        if (merged.changed) {
-          await writeJsonFile(currentKeysPath, merged.updatedKeys);
-        }
+        const merged = await updateJsonFileCas(currentKeysPath, {}, (cur) => {
+          const m2 = restoreModKeys(cur, repoKeys);
+          return { data: m2.updatedKeys, changed: m2.changed, conflicts: m2.skippedConflicts };
+        });
+        keyConflicts = merged.conflicts ?? [];
       }
     }
 
@@ -1787,10 +1788,6 @@ export async function disableMod(name, state) {
     }
   }
 
-  const keysPath = joinPath(appHome(), "keys.json");
-  const keysData = await readJsonFile(keysPath, {});
-  const extractedKeys = extractModKeys(keysData, name, allBlockIds);
-
   const disDir = joinPath(disabledRoot(), name);
   let symlinkTarget = null;
   if (linked) {
@@ -1807,14 +1804,18 @@ export async function disableMod(name, state) {
   for (const edit of layoutEdits) {
     await writeJsonFile(edit.filePath, edit.updatedLayout);
   }
-  if (extractedKeys.changed) {
-    await writeJsonFile(keysPath, extractedKeys.updatedKeys);
-  }
+  // CAS: the directory surgery above gives a concurrent keys.json edit room to land;
+  // extract against a fresh read and reject stale commits instead of clobbering.
+  const keysPath = joinPath(appHome(), "keys.json");
+  const keyResult = await updateJsonFileCas(keysPath, {}, (cur) => {
+    const ex = extractModKeys(cur, name, allBlockIds);
+    return { data: ex.updatedKeys, changed: ex.changed, stashedKeys: ex.stashedKeys };
+  });
 
   state.disabled[name] = {
     disabledAt: Date.now(),
     layoutRemovals: layoutEdits.map((e) => ({ layout: e.layout, removals: e.removals })),
-    stashedKeys: extractedKeys.stashedKeys,
+    stashedKeys: keyResult.stashedKeys,
     isSymlink: linked,
     symlinkTarget,
   };
@@ -1866,13 +1867,13 @@ export async function enableMod(name, state) {
 
   let keyConflicts = [];
   if (disabledInfo.stashedKeys && Object.keys(disabledInfo.stashedKeys).length > 0) {
+    // CAS commit against a fresh read — restoring the mod copy above may have taken a moment.
     const keysPath = joinPath(appHome(), "keys.json");
-    const keysData = await readJsonFile(keysPath, {});
-    const restoredKeys = restoreModKeys(keysData, disabledInfo.stashedKeys);
-    keyConflicts = restoredKeys.skippedConflicts;
-    if (restoredKeys.changed) {
-      await writeJsonFile(keysPath, restoredKeys.updatedKeys);
-    }
+    const restoredKeys = await updateJsonFileCas(keysPath, {}, (cur) => {
+      const rk = restoreModKeys(cur, disabledInfo.stashedKeys);
+      return { data: rk.updatedKeys, changed: rk.changed, conflicts: rk.skippedConflicts };
+    });
+    keyConflicts = restoredKeys.conflicts ?? [];
   }
 
   const health = await checkModHealth(destDir);
@@ -2207,6 +2208,7 @@ export async function deleteLayout(name, state, { deleteOrphanMods = true, clean
   // Map every mod reference in this layout, and which block ids belong to it.
   const refs = collectLayoutRefs(target.data);
   const modNamesInLayout = [...new Set(refs.map((r) => r.mod))];
+  /** @type {Record<string, string[]>} */
   const blockIdsByMod = {};
   for (const r of refs) {
     if (!r.id) continue;
@@ -2214,7 +2216,9 @@ export async function deleteLayout(name, state, { deleteOrphanMods = true, clean
   }
 
   // Mods referenced only by this layout become orphans once it is gone.
+  /** @type {string[]} */
   const orphans = [];
+  /** @type {string[]} */
   const retained = [];
   for (const modName of modNamesInLayout) {
     if (shippedMods.has(modName)) continue; // never touch shipped mods
@@ -2229,26 +2233,30 @@ export async function deleteLayout(name, state, { deleteOrphanMods = true, clean
   // mods keep bindings that point at blocks in OTHER layouts (block-scoped
   // extraction with an empty mod name only).
   const keysPath = joinPath(appHome(), "keys.json");
-  let keysData = await readJsonFile(keysPath, {});
   if (cleanKeys) {
-    let changed = false;
-    for (const modName of retained) {
-      const ids = blockIdsByMod[modName] ?? [];
-      if (!ids.length) continue;
-      const res = extractModKeys(keysData, "", ids);
-      if (res.changed) {
-        keysData = res.updatedKeys;
-        changed = true;
+    // One CAS read-modify-write over the whole extraction loop: a concurrent
+    // keys.json edit is re-read and merged instead of being clobbered.
+    await updateJsonFileCas(keysPath, {}, (cur) => {
+      let data = cur;
+      let changed = false;
+      for (const modName of retained) {
+        const ids = blockIdsByMod[modName] ?? [];
+        if (!ids.length) continue;
+        const res = extractModKeys(data, "", ids);
+        if (res.changed) {
+          data = res.updatedKeys;
+          changed = true;
+        }
       }
-    }
-    for (const modName of orphans) {
-      const res = extractModKeys(keysData, modName, blockIdsByMod[modName] ?? []);
-      if (res.changed) {
-        keysData = res.updatedKeys;
-        changed = true;
+      for (const modName of orphans) {
+        const res = extractModKeys(data, modName, blockIdsByMod[modName] ?? []);
+        if (res.changed) {
+          data = res.updatedKeys;
+          changed = true;
+        }
       }
-    }
-    if (changed) await writeJsonFile(keysPath, keysData);
+      return { data, changed };
+    });
   }
 
   // Remove the layout file itself.

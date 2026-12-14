@@ -1,6 +1,6 @@
 import * as fs from "fs/promises";
 import { createHash } from "crypto";
-import { appHome, exec, readTextFile, window } from "herdr";
+import { appHome, exec, window, writeTextFile } from "herdr";
 
 export const IGNORED_NAMES = new Set([
   ".git",
@@ -208,7 +208,7 @@ export function defaultState() {
  * @param {string} filePath
  * @param {string} content
  */
-async function writeFileAtomic(filePath, content) {
+export async function writeFileAtomic(filePath, content) {
   const dir = parentDir(filePath);
   await fs.mkdir(dir, { recursive: true });
   if (window()?.platform === "windows") {
@@ -320,13 +320,64 @@ export async function writeJsonFile(filePath, obj) {
 }
 
 export async function readJsonFile(filePath, fallback = null) {
+  let text;
   try {
-    const text = await readTextFile(filePath);
-    if (text === null) return fallback;
+    // fs/promises has no size cap — herdr's readTextFile stops at 1 MiB and would
+    // make an oversized JSON file look absent (read failure confused with "missing").
+    text = await fs.readFile(filePath, "utf8");
+  } catch {
+    return fallback;
+  }
+  try {
     return JSON.parse(text);
   } catch {
     return fallback;
   }
+}
+
+/**
+ * Read-modify-write with stale-snapshot protection. Captures the raw file text,
+ * runs `mutate(data)` (must be pure — no IO of its own), then commits via herdr's
+ * writeTextFile, which rejects when the on-disk content changed since capture and
+ * replaces atomically otherwise. On a stale conflict the whole read-mutate-write
+ * cycle retries against fresh content; throws after `maxAttempts` so callers can
+ * surface a retry error instead of clobbering concurrent edits.
+ * Contract: mutate returns { data, changed?, ...extras }; when `changed === false`
+ * nothing is written and its result is returned as-is.
+ * @param {string} filePath
+ * @param {*} fallback
+ * @param {(data: *, raw: string | null) => *} mutate
+ * @param {number} [maxAttempts]
+ */
+export async function updateJsonFileCas(filePath, fallback, mutate, maxAttempts = 3) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let raw = null;
+    try {
+      raw = await fs.readFile(filePath, "utf8");
+    } catch {
+      raw = null; // absent — CAS expected=null requires it to still be absent at commit
+    }
+    let data = fallback;
+    if (raw !== null) {
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        data = fallback; // corrupt file — mutate the fallback shape; committing over raw repairs it
+      }
+    }
+    const result = await mutate(data, raw);
+    if (result && result.changed === false) return result;
+    const text = `${JSON.stringify(result?.data ?? data, null, 2)}\n`;
+    try {
+      await fs.mkdir(parentDir(filePath), { recursive: true });
+      await writeTextFile(filePath, text, raw);
+      return result;
+    } catch (err) {
+      lastErr = err; // stale snapshot or IO failure — retry against fresh content
+    }
+  }
+  throw new Error(`Gave up after ${maxAttempts} attempts — the file kept changing on disk: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
 }
 
 export async function openFolderInOS(dirPath) {

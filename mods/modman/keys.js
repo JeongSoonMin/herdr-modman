@@ -1,6 +1,6 @@
 import * as fs from "fs/promises";
 import { appHome, readTextFile } from "herdr";
-import { joinPath, writeJsonFile } from "./store.js";
+import { joinPath, writeFileAtomic, writeJsonFile } from "./store.js";
 
 // Keybinding management for ~/.config/herdr-app/keys.json. The pure helpers
 // (parse*/list/find/apply*) never touch the filesystem so they are unit-testable
@@ -211,16 +211,19 @@ export function applyRemoveBinding(keysData, section, chord) {
 
 /**
  * Read keys.json fresh. Throws a user-facing error when the file exists but is
- * corrupt — callers must never overwrite it blindly in that case.
+ * corrupt or unreadable for any other reason — callers must never overwrite it
+ * blindly in that case, and a failed read must not be mistaken for "file absent"
+ * (which would let the next save clobber real bindings). fs/promises reads have
+ * no 1 MiB cap, unlike herdr's readTextFile.
  */
 export async function readKeysFile() {
-  let text = null;
+  let text;
   try {
-    text = await readTextFile(keysPath());
-  } catch {
-    text = null;
+    text = await fs.readFile(keysPath(), "utf8");
+  } catch (err) {
+    if (err && err.code === "ENOENT") return { data: {}, exists: false, raw: null };
+    throw new Error(`Could not read keys.json (${err?.message ?? err}) — fix the file or its permissions before editing bindings here.`);
   }
-  if (text === null) return { data: {}, exists: false, raw: null };
   let parsed;
   try {
     parsed = JSON.parse(text);
@@ -244,7 +247,8 @@ export async function restoreKeysRaw(raw) {
     await fs.unlink(path).catch(() => {});
     return;
   }
-  await fs.writeFile(path, raw);
+  // Atomic tmp+mv (store helper): a rollback must never leave a half-written file.
+  await writeFileAtomic(path, raw);
 }
 
 /** Herdr writes keys.error when it rejects the live file; null when absent. */
