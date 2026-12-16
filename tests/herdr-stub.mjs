@@ -17,8 +17,17 @@ export const failCommands = new Set();
 // (e.g. the Windows atomicSwapDir script) even when the binary cannot run here.
 export const execCalls = [];
 
+// Test-only canned responses keyed by full argv ("gh auth token"), consulted before
+// failCommands and real execution — lets tests simulate `gh` returning a login token
+// without needing one on the runner.
+export const execResponses = new Map();
+
 export async function exec(cmd, args = [], opts = {}) {
   execCalls.push({ cmd, args: [...args] });
+  const responseKey = [cmd, ...args].join(" ");
+  if (execResponses.has(responseKey)) {
+    return { code: 0, stdout: "", stderr: "", ...execResponses.get(responseKey) };
+  }
   if (failCommands.has(cmd)) {
     // The runtime rejects when it can't start a program — injected misses must throw too,
     // so fallback paths that rely on rejection (checkModHealth's missing-CLI detection)

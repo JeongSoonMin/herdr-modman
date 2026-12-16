@@ -19,6 +19,51 @@ export async function isGitAvailable() {
   }
 }
 
+// When the user is signed in through the GitHub CLI, authenticated API requests raise the
+// ceiling from 60/hour (unauthenticated) to 5000/hour — an "Update All" burst or a shared
+// machine exhausts the anonymous quota easily. The token lives in memory only: never written
+// to state files, logs, or error messages, and never passed on a command line.
+const GH_TOKEN_TTL_MS = 10 * 60_000; // re-resolve periodically so `gh auth login` mid-session is picked up
+let ghTokenCache = null; // { token: string|null, at: number }
+let ghTokenPromise = null; // single-flight: a concurrent burst fires at most one `gh auth token`
+
+async function resolveGhToken() {
+  try {
+    const r = await exec("gh", ["auth", "token"], { timeout: 5000 });
+    if (r.code !== 0) return null; // gh present but not logged in
+    const token = String(r.stdout ?? "").trim();
+    return token || null;
+  } catch {
+    return null; // gh not installed — stay unauthenticated like before
+  }
+}
+
+export async function githubAuthToken() {
+  if (ghTokenCache && Date.now() - ghTokenCache.at < GH_TOKEN_TTL_MS) return ghTokenCache.token;
+  if (!ghTokenPromise) {
+    ghTokenPromise = resolveGhToken().then((token) => {
+      ghTokenCache = { token, at: Date.now() };
+      ghTokenPromise = null;
+      return token;
+    });
+  }
+  return ghTokenPromise;
+}
+
+/** Test-only: drop the cached token so a test can change the injected `gh` response. */
+export function invalidateGhTokenCache() {
+  ghTokenCache = null;
+  ghTokenPromise = null;
+}
+
+/** Headers for every api.github.com request, with Bearer auth when a gh login exists. */
+export async function ghHeaders() {
+  const headers = { ...GH_HEADERS };
+  const token = await githubAuthToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
 function cleanRepoName(repo) {
   return String(repo ?? "").replace(/\.git$/i, "");
 }
@@ -247,7 +292,7 @@ export async function fetchSubpathLatestSha(source) {
     if (source.branch) params.push(`sha=${encodeURIComponent(source.branch)}`);
     if (source.subpath) params.push(`path=${encodeURIComponent(source.subpath)}`);
     const url = `https://api.github.com/repos/${source.owner}/${source.repo}/commits?${params.join("&")}`;
-    const res = await fetch(url, { headers: GH_HEADERS });
+    const res = await fetch(url, { headers: await ghHeaders() });
     if (!res.ok) return null;
     const data = await res.json();
     const sha = Array.isArray(data) ? data[0]?.sha : null;
@@ -264,7 +309,7 @@ export async function fetchRepoFileContent(source) {
   const ref = source.branch ? `?ref=${encodeURIComponent(source.branch)}` : "";
   const encodedPath = String(source.subpath).split("/").map(encodeURIComponent).join("/");
   const url = `https://api.github.com/repos/${source.owner}/${source.repo}/contents/${encodedPath}${ref}`;
-  const res = await fetch(url, { headers: GH_HEADERS });
+  const res = await fetch(url, { headers: await ghHeaders() });
   if (!res.ok) {
     throw new Error(`GitHub API returned ${res.status} for ${source.owner}/${source.repo}/${source.subpath}`);
   }
@@ -279,7 +324,7 @@ async function fetchIncomingCommits(owner, repo, installedSha, remoteSha, subpat
   try {
     if (subpath) {
       const listUrl = `https://api.github.com/repos/${owner}/${repo}/commits?sha=${encodeURIComponent(remoteSha)}&path=${encodeURIComponent(subpath)}&per_page=6`;
-      const res = await fetch(listUrl, { headers: GH_HEADERS });
+      const res = await fetch(listUrl, { headers: await ghHeaders() });
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data)) {
@@ -299,7 +344,7 @@ async function fetchIncomingCommits(owner, repo, installedSha, remoteSha, subpat
     }
     if (installedSha && remoteSha) {
       const compareUrl = `https://api.github.com/repos/${owner}/${repo}/compare/${installedSha}...${remoteSha}`;
-      const res = await fetch(compareUrl, { headers: GH_HEADERS });
+      const res = await fetch(compareUrl, { headers: await ghHeaders() });
       if (res.ok) {
         const data = await res.json();
         const commits = Array.isArray(data?.commits) ? data.commits : [];
@@ -313,7 +358,7 @@ async function fetchIncomingCommits(owner, repo, installedSha, remoteSha, subpat
       }
     }
     const listUrl = `https://api.github.com/repos/${owner}/${repo}/commits?sha=${encodeURIComponent(remoteSha)}&per_page=5`;
-    const res = await fetch(listUrl, { headers: GH_HEADERS });
+    const res = await fetch(listUrl, { headers: await ghHeaders() });
     if (!res.ok) return [];
     const data = await res.json();
     if (!Array.isArray(data)) return [];
@@ -374,7 +419,7 @@ async function downloadRepoViaGitHubApi(source, cloneDir) {
   const { owner, repo } = source;
   let branch = source.branch;
   if (!branch) {
-    const repoRes = await fetch(`https://api.github.com/repos/${owner}/${repo}`, { headers: GH_HEADERS });
+    const repoRes = await fetch(`https://api.github.com/repos/${owner}/${repo}`, { headers: await ghHeaders() });
     if (!repoRes.ok) {
       throw new Error(`GitHub API repo lookup failed (${repoRes.status})`);
     }
@@ -384,7 +429,7 @@ async function downloadRepoViaGitHubApi(source, cloneDir) {
 
   const commitRes = await fetch(
     `https://api.github.com/repos/${owner}/${repo}/commits/${encodeURIComponent(branch)}`,
-    { headers: GH_HEADERS }
+    { headers: await ghHeaders() }
   );
   if (!commitRes.ok) {
     throw new Error(`GitHub API commit lookup failed (${commitRes.status})`);
@@ -395,7 +440,7 @@ async function downloadRepoViaGitHubApi(source, cloneDir) {
 
   const treeRes = await fetch(
     `https://api.github.com/repos/${owner}/${repo}/git/trees/${commitSha}?recursive=1`,
-    { headers: GH_HEADERS }
+    { headers: await ghHeaders() }
   );
   if (!treeRes.ok) {
     throw new Error(`GitHub API tree lookup failed (${treeRes.status})`);
@@ -424,7 +469,7 @@ async function downloadRepoViaGitHubApi(source, cloneDir) {
       const blob = blobs[idx++];
       const blobRes = await fetch(
         `https://api.github.com/repos/${owner}/${repo}/git/blobs/${blob.sha}`,
-        { headers: GH_HEADERS }
+        { headers: await ghHeaders() }
       );
       if (!blobRes.ok) {
         throw new Error(`GitHub API blob download failed (${blobRes.status}) for ${blob.path}`);
@@ -655,12 +700,7 @@ export async function discoverCommunityMods(query = "", kind = "mod") {
   const topic = kind === "layout" ? "herdr-layout" : "herdr-mod";
   const q = query.trim() ? `topic:${topic} ${query.trim()}` : `topic:${topic}`;
   const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&sort=updated&per_page=20`;
-  const res = await fetch(url, {
-    headers: {
-      Accept: "application/vnd.github+json",
-      "User-Agent": "herdr-modman",
-    },
-  });
+  const res = await fetch(url, { headers: await ghHeaders() });
   if (!res.ok) {
     throw new Error(`GitHub search failed (${res.status})`);
   }

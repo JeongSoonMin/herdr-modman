@@ -41,7 +41,7 @@ One window to manage everything installed in Herdr: see which mods are installed
 
 ## Watch out
 
-- If `git` is not installed on `PATH`, public GitHub repositories are checked and downloaded via the GitHub REST API (subject to GitHub's unauthenticated rate limit of 60 requests/hour). Private repositories require `git` with local credentials.
+- If `git` is not installed on `PATH`, public GitHub repositories are checked and downloaded via the GitHub REST API — authenticated with `gh auth token` when the GitHub CLI is logged in (5,000 requests/hour; the token stays in memory only), otherwise subject to the unauthenticated 60 requests/hour quota. Private repositories require `git` with local credentials.
 - Symlinked mods cannot be overwritten or rolled back in place by `Update`; pull updates in their target repository instead (disabling/enabling still stashes and restores the symlink).
 - `herdr`'s `fs/promises` runtime only provides `readFile`, `writeFile`, `readdir`, `exists`, `unlink`, `rmdir`, and `mkdir`, so all directory operations are implemented recursively and guard against deleting paths outside `appHome()`. There is no rename API either, so atomic file replacement writes a temp file and moves it with `exec("mv")`, falling back to a direct write on Windows. Directory swaps (`Update`, restore, rollback) likewise need a shell: POSIX uses `sh -c 'rm -rf && mv'`; Windows runs one PowerShell `-Command` invocation with both paths embedded as single-quoted literals — `powershell -Command` never binds trailing argv to `$args`, so passing them as separate arguments silently fails there.
 - `checking()` is guarded in `init()` so `herdr-app check` performs no filesystem, git, or network side effects.

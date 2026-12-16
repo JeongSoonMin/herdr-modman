@@ -3,7 +3,70 @@ import assert from "node:assert/strict";
 import { register } from "node:module";
 
 register("./herdr-hook.mjs", import.meta.url);
-const { parseSourceInput } = await import("../mods/modman/sources.js");
+const stub = await import("./herdr-stub.mjs");
+const { parseSourceInput, ghHeaders, githubAuthToken, invalidateGhTokenCache } =
+  await import("../mods/modman/sources.js");
+
+test("ghHeaders carries a Bearer token when the GitHub CLI is logged in", async () => {
+  // Update checks hit api.github.com; with `gh auth login` present they must authenticate
+  // (5000 req/h) instead of burning the anonymous 60 req/h quota.
+  invalidateGhTokenCache();
+  stub.execResponses.set("gh auth token", { stdout: "fake-token-abc\n" });
+  try {
+    const headers = await ghHeaders();
+    assert.equal(headers.Authorization, "Bearer fake-token-abc");
+    assert.equal(headers.Accept, "application/vnd.github+json");
+    assert.equal(headers["User-Agent"], "herdr-modman");
+    // The token must never reach the command line — only `gh auth token` with no args.
+    const ghCalls = stub.execCalls.filter((c) => c.cmd === "gh");
+    assert.deepEqual(ghCalls.map((c) => c.args), [["auth", "token"]]);
+  } finally {
+    stub.execResponses.delete("gh auth token");
+    invalidateGhTokenCache();
+  }
+});
+
+test("ghHeaders omits Authorization when gh is missing or logged out", async () => {
+  invalidateGhTokenCache();
+  try {
+    // No gh on PATH at all (spawn miss) → unauthenticated, exactly like before.
+    stub.failCommands.add("gh");
+    const offline = await ghHeaders();
+    assert.equal(offline.Authorization, undefined);
+    assert.equal(offline.Accept, "application/vnd.github+json");
+
+    // gh installed but not logged in (non-zero exit) → still unauthenticated.
+    invalidateGhTokenCache();
+    stub.failCommands.delete("gh");
+    stub.execResponses.set("gh auth token", { code: 1, stdout: "" });
+    const loggedOut = await ghHeaders();
+    assert.equal(loggedOut.Authorization, undefined);
+  } finally {
+    stub.failCommands.delete("gh");
+    stub.execResponses.delete("gh auth token");
+    invalidateGhTokenCache();
+  }
+});
+
+test("concurrent header requests resolve the gh token at most once (single-flight)", async () => {
+  invalidateGhTokenCache();
+  stub.execResponses.set("gh auth token", { stdout: "tok\n" });
+  try {
+    const before = stub.execCalls.filter((c) => c.cmd === "gh").length;
+    const [a, b] = await Promise.all([githubAuthToken(), githubAuthToken()]);
+    assert.equal(a, "tok");
+    assert.equal(b, "tok");
+    const ghCalls = stub.execCalls.filter((c) => c.cmd === "gh");
+    assert.equal(ghCalls.length - before, 1, "a burst must fire a single `gh auth token`");
+
+    // Cached within the TTL — no second exec after resolution.
+    await githubAuthToken();
+    assert.equal(stub.execCalls.filter((c) => c.cmd === "gh").length - before, 1);
+  } finally {
+    stub.execResponses.delete("gh auth token");
+    invalidateGhTokenCache();
+  }
+});
 
 test("shorthand owner/repo parses to repo root", () => {
   const s = parseSourceInput("JeongSoonMin/herdr-modman");

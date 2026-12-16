@@ -25,6 +25,7 @@ Manage all installed Herdr mods and layouts from a single `840×600` overlay wit
 ## Prerequisites
 
 - `git` on `PATH` (optional for public GitHub repositories—`modman` automatically falls back to the GitHub REST API if `git` is unavailable)
+- `gh` (GitHub CLI, optional)—when logged in (`gh auth login`), API checks authenticate with its token instead of the anonymous 60 requests/hour quota
 - `herdr-app` CLI (automatically linked at `~/.local/bin/herdr-app` by Herdr on macOS)
 
 ## Quick Install (via Herdr Agent)
