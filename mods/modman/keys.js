@@ -170,6 +170,35 @@ export function findBinding(keysData, section, chord) {
   return Object.prototype.hasOwnProperty.call(bindings, chord) ? bindings[chord] : null;
 }
 
+/** True when an action opens <modName> as an overlay (string or object form). */
+export function actionOpensMod(action, modName) {
+  if (typeof action === "string") return action.trim() === `mod.open:${modName}`;
+  if (action && typeof action === "object") {
+    return String(action.command ?? "") === "mod.open" && action.args?.name === modName;
+  }
+  return false;
+}
+
+/**
+ * Plan how to make `mod.open:<modName>` reachable from anywhere, without ever
+ * clobbering an existing binding. Only a `global` binding opens the overlay from
+ * any context — layout- or terminal-scoped ones do not — so those are ignored.
+ * Pure — does not mutate keysData.
+ * - `present`: a global binding already opens it; nothing to do.
+ * - `add`: the target global chord is free; caller should upsert `binding`.
+ * - `conflict`: global[chord] is taken by a different action; report it, leave it.
+ */
+export function planSelfOpenBinding(keysData, { modName, chord }) {
+  const data = isBindingMap(keysData) ? keysData : {};
+  const global = isBindingMap(data.global) ? data.global : {};
+  for (const [c, action] of Object.entries(global)) {
+    if (actionOpensMod(action, modName)) return { action: "present", section: "global", chord: c, binding: action };
+  }
+  const existing = findBinding(data, "global", chord);
+  if (existing !== null) return { action: "conflict", chord, existing };
+  return { action: "add", chord, binding: `mod.open:${modName}` };
+}
+
 /**
  * Other sections that register the same chord. Legal by design (the more
  * specific section wins), so this is informational — never a conflict.

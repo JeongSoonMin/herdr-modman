@@ -35,7 +35,8 @@ One window to manage everything installed in Herdr: see which mods are installed
 - `mods/modman/sources.js`: URL/shorthand parsing (`owner/repo[/tree/<branch>[/<subpath>]]`, `github.com`, `git@github.com`, `herdr.dev/mods`, `herdr.dev/layouts`) with subpath validation that rejects `..`/empty segments, `.git` detection, `git ls-remote`, shallow `git clone`, GitHub compare/commits and `topic:herdr-mod` search via `fetch`.
 - `mods/modman/herdr-ops.js`: shipped registry parsing, layout tree & `keys.json` detach/restore helpers, mod scanning, `herdr-app check` runner, mod backup snapshots (`createModBackup`, `listModBackups`, `restoreModBackup`, `deleteModBackup`, plus legacy flat-backup migration), and lifecycle actions (`installModFromSource`, `updateMod`, `updateAllMods`, `rollbackMod`, `disableMod`, `enableMod`, `deleteMod`, `switchActiveLayout`).
 - `tests/`: unit tests under plain Node (`npm test`) — a resolve hook maps `herdr` to a stub and `fs/promises` to a shim adding the runtime's `exists()`, which Node removed, so mod modules import unmodified.
-- `keys.json`: `"global": { "cmd-shift-x": "mod.open:modman" }`.
+- `keys.json`: register the shortcut by default — merge `"global": { "cmd-shift-x": "mod.open:modman" }` (or `ctrl-shift-x` on Linux/Windows) into the user's `~/.config/herdr-app/keys.json`, skipping only when that chord already maps to a different action (never overwrite it; mention the conflict instead). Modman also adds this binding itself on first open when the chord is free, so a manual copy still gets a shortcut.
+- Open once after a fresh install: run `herdr-app do mod.open --name modman` so the window appears without the palette and the first-run shortcut is registered. Skip when Modman was already installed. This is the only way a `place: "none"` overlay can open itself — Herdr has no install hook and does not start `"none"` mods until a layout or another mod places them.
 - `AGENTS.local.md`: append the `<!-- modman:start --> ... <!-- modman:end -->` rule block (and write `mods/modman/.modman.json` with this repo's source/SHA) when installing via a Herdr agent so future agent-installed mods auto-register with Modman.
 
 ## Watch out
@@ -48,7 +49,7 @@ One window to manage everything installed in Herdr: see which mods are installed
 ## Done when
 
 - `herdr-app check ~/.config/herdr-app/mods/modman` exits `0`.
-- Opening `Manage Mods (Modman)` from the Command Palette or pressing `Cmd+Shift+X` opens the `840×600` Modman overlay showing installed and shipped mods, with `Agent Sync: On` active in the footer when `AGENTS.local.md` contains the Modman block.
+- Opening `Manage Mods (Modman)` from the Command Palette or pressing `Cmd+Shift+X` (the shortcut is registered on first open when the chord is free) opens the `840×600` Modman overlay showing installed and shipped mods, with `Agent Sync: On` active in the footer when `AGENTS.local.md` contains the Modman block.
 - Linking or adopting a tracked mod and clicking `Check Updates` resolves its remote SHA and shows `Update` / `Update All (N)` when behind upstream.
 - `Disable` moves a user mod to `data/modman/disabled/` and `Enable` restores it along with its personal layout/key references.
 - Installing a repository from `+ Install` clones, validates with `herdr-app check`, and adds it to the `Installed` list.

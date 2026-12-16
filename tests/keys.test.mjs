@@ -119,6 +119,45 @@ test("applyUpsertBinding creates or overwrites without mutating the input", () =
   assert.equal(overwritten.data.global["cmd-p"], "other.action");
 });
 
+test("planSelfOpenBinding adds a free chord, reports conflicts, and never clobbers", () => {
+  // Free chord → add the string action that opens modman.
+  assert.deepEqual(keys.planSelfOpenBinding({}, { modName: "modman", chord: "cmd-shift-x" }), {
+    action: "add",
+    chord: "cmd-shift-x",
+    binding: "mod.open:modman",
+  });
+
+  // A global binding on another chord already makes it reachable → present.
+  const present = keys.planSelfOpenBinding(
+    { global: { "cmd-shift-m": "mod.open:modman" } },
+    { modName: "modman", chord: "cmd-shift-x" }
+  );
+  assert.equal(present.action, "present");
+  assert.equal(present.chord, "cmd-shift-m");
+
+  // A layout-scoped binding does not open it everywhere, so still add a global one.
+  const layoutOnly = keys.planSelfOpenBinding(
+    { "layout:work": { "cmd-shift-x": "mod.open:modman" } },
+    { modName: "modman", chord: "cmd-shift-x" }
+  );
+  assert.equal(layoutOnly.action, "add");
+
+  // Object form counts too.
+  const objectForm = keys.planSelfOpenBinding(
+    { global: { "cmd-shift-x": { command: "mod.open", args: { name: "modman" } } } },
+    { modName: "modman", chord: "cmd-shift-x" }
+  );
+  assert.equal(objectForm.action, "present");
+
+  // Target chord taken by another action → conflict, with the existing binding.
+  const conflict = keys.planSelfOpenBinding(
+    { global: { "cmd-shift-x": "send:something" } },
+    { modName: "modman", chord: "cmd-shift-x" }
+  );
+  assert.equal(conflict.action, "conflict");
+  assert.equal(conflict.existing, "send:something");
+});
+
 test("applyRemoveBinding drops emptied non-global sections but keeps global", () => {
   const data = { global: { "cmd-g": "graph" }, "layout:x": { "cmd-g": "x.graph" } };
 

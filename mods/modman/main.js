@@ -1,6 +1,6 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, Popover } from "gpui-base";
-import { checking, closeOverlay, props, theme } from "herdr";
+import { checking, closeOverlay, props, theme, window } from "herdr";
 import { defaultState, parentDir, saveState } from "./store.js";
 import {
   applyRemoveBinding,
@@ -11,6 +11,7 @@ import {
   parseActionInput,
   parseChordInput,
   parseSectionInput,
+  planSelfOpenBinding,
   readKeysError,
   readKeysFile,
   restoreKeysRaw,
@@ -212,6 +213,7 @@ export default class Modman extends View {
     this.runTask(cx, "Scanning mods…", async (cx) => {
       await cleanupTmpDir();
       await this.reload();
+      await this.ensureSelfShortcut(cx);
       if (shouldAutoCheck(this.state, this.mods, undefined, this.layouts)) {
         this.busyLabel = "Auto-checking updates…";
         cx.notify();
@@ -257,6 +259,56 @@ export default class Modman extends View {
         this.selectedName = visible[0]?.name ?? this.mods[0]?.name ?? null;
       }
     }
+  }
+
+  selfOpenChord() {
+    return window()?.platform === "macos" ? "cmd-shift-x" : "ctrl-shift-x";
+  }
+
+  /**
+   * Register Modman's own global shortcut the first time it opens. Users who
+   * copy the mod by hand (and skip the old "optional" keys.json merge) would
+   * otherwise only find it through the command palette. Never clobbers: a chord
+   * already bound to something else is reported and left alone, and the attempt
+   * is recorded in state so a binding the user removes on purpose stays removed.
+   */
+  async ensureSelfShortcut(cx) {
+    if (this.state?.settings?.selfKeybindAt) return;
+    const chord = this.selfOpenChord();
+    try {
+      const plan = planSelfOpenBinding(this.keysData, { modName: "modman", chord });
+      if (plan.action === "present") {
+        this.markSelfShortcutAt();
+      } else if (plan.action === "conflict") {
+        this.markSelfShortcutAt();
+        this.statusMessage = {
+          level: "warning",
+          text: `${chord} is already bound to ${formatKeyAction(plan.existing)} — open Modman from the Command Palette (search "Manage Mods") or add a binding in a mod's Keybindings card.`,
+        };
+      } else {
+        const outcome = await this.mutateKeysFile(cx, (data) =>
+          applyUpsertBinding(data, "global", chord, plan.binding)
+        );
+        this.keysData = outcome.data;
+        this.markSelfShortcutAt();
+        this.statusMessage = {
+          level: "success",
+          text: `Modman shortcut added: ${chord} — press it any time to open this window.`,
+        };
+      }
+    } catch (err) {
+      this.markSelfShortcutAt();
+      this.statusMessage = {
+        level: "warning",
+        text: `Could not add the Modman shortcut automatically (${String(err?.message ?? err)}). Open it from the Command Palette (search "Manage Mods").`,
+      };
+    } finally {
+      await saveState(this.state);
+    }
+  }
+
+  markSelfShortcutAt() {
+    if (this.state?.settings) this.state.settings.selfKeybindAt = Date.now();
   }
 
   runTask(cx, label, fn) {

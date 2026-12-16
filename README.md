@@ -33,20 +33,23 @@ Ask your agent inside Herdr:
 
 > Read `~/.config/herdr-app/AGENTS.md`, then install `https://github.com/JeongSoonMin/herdr-modman` using its `RECIPE.md`.
 
+The recipe opens Modman once after installing (`herdr-app do mod.open --name modman`), so the window appears without touching the palette. A `place: "none"` overlay cannot start itself; only an installer (agent/script) can launch it on first install.
+
 ## Manual Installation
 
 No layout cloning or JSON editing is required—`modman` runs as an overlay modal from the command palette or a global shortcut:
 
 1. Copy `mods/modman/` into `~/.config/herdr-app/mods/modman/`.
-2. *(Optional)* Merge `keys.json` into `~/.config/herdr-app/keys.json` to bind `Cmd+Shift+X` (use `ctrl-shift-x` on Linux/Windows):
-   ```json
-   "cmd-shift-x": "mod.open:modman"
-   ```
-3. Verify:
+2. Verify:
    ```sh
    herdr-app check ~/.config/herdr-app/mods/modman
    ```
-4. Open via `Cmd+Shift+X` or Command Palette (`Cmd+Shift+P` → **Manage Mods (Modman)**).
+3. Open it once — from the Command Palette (`Cmd+Shift+P` → **Manage Mods (Modman)**) or with `herdr-app do mod.open --name modman`. On first open Modman registers its own global shortcut — `Cmd+Shift+X` on macOS, `ctrl-shift-x` elsewhere — in `~/.config/herdr-app/keys.json` when that chord is free. If the chord is already bound to something else it leaves that binding untouched and says so in the footer; you can then add a binding from the mod detail's **Keybindings** card.
+   - To bind it yourself (or pick a different chord), merge into the `global` section of `~/.config/herdr-app/keys.json`:
+     ```json
+     "global": { "cmd-shift-x": "mod.open:modman" }
+     ```
+4. After that, open via `Cmd+Shift+X` (or your chosen chord) or the Command Palette.
 5. *(Optional)* Click **`Agent Sync: Off`** in the bottom-right footer to switch it to **`Agent Sync: On`** so mods installed later by your Herdr agent are tracked automatically.
 
 ## Data & State Storage

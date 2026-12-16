@@ -188,6 +188,9 @@ export function defaultSettings() {
   return {
     autoCheck: true,
     lastAutoCheckAt: null,
+    // Set once Modman has tried to register its own global shortcut. The cut-off
+    // keeps a binding the user removed on purpose from being re-added on open.
+    selfKeybindAt: null,
   };
 }
 
@@ -257,6 +260,7 @@ export async function loadState() {
       ...defaultSettings(),
       autoCheck: rawSettings.autoCheck !== false,
       lastAutoCheckAt: typeof rawSettings.lastAutoCheckAt === "number" ? rawSettings.lastAutoCheckAt : null,
+      selfKeybindAt: typeof rawSettings.selfKeybindAt === "number" ? rawSettings.selfKeybindAt : null,
     },
   };
 }
