@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { register } from "node:module";
 
 register("./herdr-hook.mjs", import.meta.url);
-const { appHome } = await import("./herdr-stub.mjs");
-const { saveState, writeJsonFile } = await import("../mods/modman/store.js");
+const stub = await import("./herdr-stub.mjs");
+const { appHome } = stub;
+const { saveState, writeJsonFile, atomicSwapDir, loadState, withTransientRetry, isTransientFsError } =
+  await import("../mods/modman/store.js");
 
 test("saveState persists mods and layouts (regression: layouts used to be dropped)", async () => {
   const state = {
@@ -41,4 +43,141 @@ test("writeJsonFile overwrites existing content", async () => {
   await writeJsonFile(target, { v: 2 });
   const parsed = JSON.parse(await fs.readFile(target, "utf8"));
   assert.equal(parsed.v, 2);
+});
+
+test("atomicSwapDir embeds Windows paths as literals — no $args reliance", async () => {
+  // Regression: `powershell -Command` does not bind trailing argv to $args, so the old
+  // "...$args[0]...$args[1]" script ran with empty paths and every Windows update/restore
+  // failed at the swap. The command text must contain the quoted paths themselves.
+  stub.setPlatformOverride("windows");
+  try {
+    const dir = join(appHome(), "data", "modman", "swap-win");
+    const stageDir = join(dir, "stage");
+    const targetDir = join(dir, "target");
+    await fs.mkdir(stageDir, { recursive: true });
+
+    stub.execCalls.length = 0;
+    try {
+      // powershell usually cannot run on macOS runners — the argv shape is what matters.
+      await atomicSwapDir(stageDir, targetDir);
+    } catch {
+      /* expected off-Windows */
+    }
+
+    const call = stub.execCalls.find((c) => c.cmd === "powershell");
+    assert.ok(call, "expected a powershell invocation on the Windows branch");
+    assert.deepEqual(call.args.slice(0, 2), ["-NoProfile", "-Command"]);
+    const script = call.args[2];
+    assert.doesNotMatch(script, /\$args/, "script must not rely on $args binding");
+
+    // Paths embedded as single-quoted literals with backslashes (joinPath yields "/").
+    const lit = (p) => `'${p.replace(/\//g, "\\")}'`;
+    assert.ok(script.includes(lit(targetDir)), `target path literal missing from: ${script}`);
+    assert.ok(script.includes(lit(stageDir)), `stage path literal missing from: ${script}`);
+
+    // Fail-fast ordering: a failed Remove-Item must not fall through to Move-Item.
+    assert.match(script, /\$ErrorActionPreference = 'Stop'/);
+    assert.match(script, /catch \{ Write-Error \$_; exit 1 \}/);
+    assert.ok(!call.args.includes(targetDir), "paths must travel inside the script only");
+  } finally {
+    stub.setPlatformOverride(null);
+  }
+});
+
+test("loadState quarantines a corrupt state file without any shell command", async () => {
+  // Regression: the quarantine used exec("mv"), which fails silently wherever no POSIX
+  // shell exists (Windows) — the corrupt file stayed and was overwritten by the next save.
+  const dir = join(appHome(), "data", "modman");
+  await fs.mkdir(dir, { recursive: true });
+  const p = join(dir, "state.json");
+  const corruptText = "{ not json !!";
+  await fs.writeFile(p, corruptText);
+
+  stub.execCalls.length = 0;
+  const state = await loadState();
+  assert.deepEqual(state.mods, {}); // default state rendered instead of a crash
+
+  const quarantined = (await fs.readdir(dir)).filter((n) => n.startsWith("state.json.corrupt-"));
+  assert.equal(quarantined.length, 1);
+  assert.equal(await fs.readFile(join(dir, quarantined[0]), "utf8"), corruptText);
+  await assert.rejects(() => fs.readFile(p, "utf8"), /ENOENT/); // original moved aside
+  assert.deepEqual(stub.execCalls, [], "quarantine must not depend on exec at all");
+});
+
+test("withTransientRetry retries transient errors with backoff and rethrows others immediately", async () => {
+  let calls = 0;
+  const flaky = async () => {
+    calls += 1;
+    if (calls < 3) {
+      const e = new Error("resource busy");
+      e.code = "EBUSY";
+      throw e;
+    }
+    return "ok";
+  };
+  assert.equal(await withTransientRetry(flaky, { baseDelayMs: 1 }), "ok");
+  assert.equal(calls, 3);
+
+  let permanent = 0;
+  await assert.rejects(
+    withTransientRetry(async () => {
+      permanent += 1;
+      const e = new Error("missing");
+      e.code = "ENOENT";
+      throw e;
+    }, { baseDelayMs: 1 }),
+    /missing/,
+  );
+  assert.equal(permanent, 1, "non-transient errors must not be retried");
+
+  // Lock wording without a .code (some runtime fs errors) is transient too.
+  let byMessage = 0;
+  const lockedByMessage = async () => {
+    byMessage += 1;
+    if (byMessage === 1) throw new Error("The process cannot access the file because it is being used by another process");
+    return true;
+  };
+  assert.equal(await withTransientRetry(lockedByMessage, { baseDelayMs: 1 }), true);
+  assert.equal(byMessage, 2);
+
+  // Exhausted transient errors rethrow the last one rather than resolve.
+  let exhausted = 0;
+  await assert.rejects(
+    withTransientRetry(async () => {
+      exhausted += 1;
+      const e = new Error("still busy");
+      e.code = "EPERM";
+      throw e;
+    }, { attempts: 3, baseDelayMs: 1 }),
+    /still busy/,
+  );
+  assert.equal(exhausted, 3);
+});
+
+test("isTransientFsError classifies lock errors only", () => {
+  const withCode = (code) => Object.assign(new Error("x"), { code });
+  assert.ok(isTransientFsError(withCode("EBUSY")));
+  assert.ok(isTransientFsError(withCode("EPERM")));
+  assert.ok(isTransientFsError(withCode("ENOTEMPTY")));
+  assert.ok(!isTransientFsError(withCode("ENOENT")));
+  assert.ok(!isTransientFsError(new Error("plain failure")));
+  assert.ok(isTransientFsError(new Error("file is locked")));
+});
+
+test("atomicSwapDir escapes single quotes in Windows paths", async () => {
+  const weird = join(appHome(), "data", "modman", "o'brien stage");
+  await fs.mkdir(weird, { recursive: true });
+  stub.setPlatformOverride("windows");
+  try {
+    stub.execCalls.length = 0;
+    try {
+      await atomicSwapDir(weird, join(appHome(), "data", "modman", "o'brien target"));
+    } catch {
+      /* expected off-Windows */
+    }
+    const script = stub.execCalls.find((c) => c.cmd === "powershell")?.args[2] ?? "";
+    assert.ok(script.includes(`'${weird.replace(/\//g, "\\").replace(/'/g, "''")}'`), `quote escaping missing from: ${script}`);
+  } finally {
+    stub.setPlatformOverride(null);
+  }
 });

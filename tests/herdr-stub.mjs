@@ -13,14 +13,26 @@ const execFileAsync = promisify(execFile);
 // missing binaries without emptying PATH (which would also break the swap shell).
 export const failCommands = new Set();
 
+// Records every exec invocation ({ cmd, args }) so tests can assert on argv shapes
+// (e.g. the Windows atomicSwapDir script) even when the binary cannot run here.
+export const execCalls = [];
+
 export async function exec(cmd, args = [], opts = {}) {
+  execCalls.push({ cmd, args: [...args] });
   if (failCommands.has(cmd)) {
-    return { code: 127, stdout: "", stderr: `${cmd}: command not found (injected)` };
+    // The runtime rejects when it can't start a program — injected misses must throw too,
+    // so fallback paths that rely on rejection (checkModHealth's missing-CLI detection)
+    // behave here exactly as they do in production.
+    throw new Error(`${cmd}: command not found (injected)`);
   }
   try {
     const { stdout, stderr } = await execFileAsync(cmd, args, opts);
     return { code: 0, stdout, stderr };
   } catch (err) {
+    if (typeof err?.code === "string" && ["ENOENT", "EACCES", "EPERM"].includes(err.code)) {
+      // Spawn failure — mirror the runtime's reject-on-unstartable contract.
+      throw new Error(`${cmd}: cannot start (${err.code})`);
+    }
     return {
       code: typeof err.code === "number" ? err.code : 1,
       stdout: err.stdout ?? "",
@@ -63,7 +75,15 @@ export async function writeTextFile(path, text, expected) {
   return null;
 }
 
+let platformOverride = null;
+
+/** Test-only: force the platform herdr's window() reports (null restores detection). */
+export function setPlatformOverride(platform) {
+  platformOverride = platform;
+}
+
 export function window() {
+  if (platformOverride) return { platform: platformOverride };
   return { platform: process.platform === "win32" ? "windows" : "macos" };
 }
 

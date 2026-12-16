@@ -112,6 +112,40 @@ export async function copyDirRecursive(src, dest, { skipIgnored = true } = {}) {
   }
 }
 
+// Windows holds file/directory handles (Herdr's watcher, hot reload, antivirus) far
+// longer than macOS does: a Disable/Delete racing such a handle fails with EPERM/EBUSY.
+// Only these transient classes are retried; real errors (ENOENT, permission denials
+// that are not lock-related) propagate immediately as before.
+const TRANSIENT_FS_CODES = new Set(["EBUSY", "EPERM", "EACCES", "ENOTEMPTY", "ESTALE"]);
+
+export function isTransientFsError(err) {
+  if (TRANSIENT_FS_CODES.has(String(err?.code ?? ""))) return true;
+  // Some runtime fs errors carry no .code — recognize the lock wording instead.
+  return /locked|being used by another process|\bin use\b/i.test(String(err?.message ?? err ?? ""));
+}
+
+// Backoff via setTimeout when the host provides one (tests/Node do); runtimes without
+// timers retry immediately — even a burst still absorbs short-lived handles.
+async function fsBackoff(ms) {
+  if (typeof globalThis.setTimeout !== "function") return;
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Runs `op` until it succeeds or fails with a non-transient error; rethrows the last transient error otherwise. */
+export async function withTransientRetry(op, { attempts = 4, baseDelayMs = 150 } = {}) {
+  let lastErr;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      return await op();
+    } catch (err) {
+      if (!isTransientFsError(err)) throw err;
+      lastErr = err;
+      if (attempt < attempts - 1) await fsBackoff(baseDelayMs * 2 ** attempt);
+    }
+  }
+  throw lastErr;
+}
+
 function assertSafeAppSubpath(dir) {
   const normApp = normalizePath(appHome());
   const normDir = normalizePath(dir);
@@ -131,7 +165,7 @@ export async function removeDirRecursive(dir) {
 
   if (linked) {
     try {
-      await fs.unlink(dir);
+      await withTransientRetry(() => fs.unlink(dir));
     } catch {
       await exec("rm", [dir]);
     }
@@ -143,17 +177,17 @@ export async function removeDirRecursive(dir) {
     const child = joinPath(dir, entry.name);
     if (await isSymlinkPath(child)) {
       try {
-        await fs.unlink(child);
+        await withTransientRetry(() => fs.unlink(child));
       } catch {
         await exec("rm", [child]);
       }
     } else if (entry.isDirectory()) {
       await removeDirRecursive(child);
     } else {
-      await fs.unlink(child);
+      await withTransientRetry(() => fs.unlink(child));
     }
   }
-  await fs.rmdir(dir);
+  await withTransientRetry(() => fs.rmdir(dir));
 }
 
 export async function hashDirectory(dir) {
@@ -246,8 +280,16 @@ export async function loadState() {
   } catch {
     // Corrupt state file: quarantine it instead of silently discarding, so the
     // evidence stays on disk and a human can recover tracking data from it.
+    // Pure fs operations only — the old exec("mv") failed silently wherever no
+    // POSIX shell exists (Windows), leaving the corrupt file to be overwritten.
     const corruptPath = `${path}.corrupt-${Date.now()}`;
-    await exec("mv", [path, corruptPath], { timeout: 10_000 }).catch(() => {});
+    try {
+      await fs.writeFile(corruptPath, text);
+      await fs.unlink(path);
+    } catch {
+      // Could not move it aside — leave state.json untouched for a human and
+      // still render Modman with the default state.
+    }
     return defaultState();
   }
   const rawSettings = parsed?.settings && typeof parsed.settings === "object" ? parsed.settings : {};
@@ -298,14 +340,21 @@ export async function atomicSwapDir(stageDir, targetDir) {
   assertSafeAppSubpath(targetDir);
   let r;
   if (window()?.platform === "windows") {
+    // `powershell -Command` never populates $args from trailing argv — extra tokens are
+    // concatenated into the command text — so both paths must be embedded in the script
+    // itself as single-quoted literals ('' escapes an inner quote). The try/catch with an
+    // explicit exit keeps a failed Remove-Item (locked files are common on Windows) from
+    // falling through to Move-Item, which would nest the stage dir inside the target
+    // instead of replacing it. Slashes become backslashes for canonical Win32 paths.
+    const psLiteral = (p) => `'${String(p).replace(/\//g, "\\").replace(/'/g, "''")}'`;
+    const t = psLiteral(targetDir);
+    const s = psLiteral(stageDir);
     r = await exec(
       "powershell",
       [
         "-NoProfile",
         "-Command",
-        "if (Test-Path -LiteralPath $args[0]) { Remove-Item -LiteralPath $args[0] -Recurse -Force }; Move-Item -LiteralPath $args[1] -Destination $args[0]",
-        targetDir,
-        stageDir,
+        `$ErrorActionPreference = 'Stop'; try { if (Test-Path -LiteralPath ${t}) { Remove-Item -LiteralPath ${t} -Recurse -Force }; Move-Item -LiteralPath ${s} -Destination ${t} } catch { Write-Error $_; exit 1 }`,
       ],
       { timeout: 15000 }
     );

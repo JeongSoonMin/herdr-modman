@@ -621,6 +621,20 @@ export async function checkModHealth(modPath) {
   };
 }
 
+/**
+ * User-facing note about a post-action validation result. Empty when the check ran
+ * and passed, warning text when it failed, or an explicit skip notice when no
+ * `herdr-app` CLI could be found (common on Windows installs) — without that last
+ * case updates would look fully validated while nothing actually ran.
+ * @param {{ ok?: boolean, missingCli?: boolean, output?: string } | null} [health]
+ */
+export function healthNote(health) {
+  if (!health) return "";
+  if (!health.ok) return `Check warning: ${health.output}`;
+  if (health.missingCli) return `Validation skipped — ${health.output}`;
+  return "";
+}
+
 export async function scanAllMods(stateInput = null) {
   const state = stateInput ?? (await loadState());
   const { shippedMods, shippedLayouts } = await readShippedRegistry();
@@ -1102,9 +1116,10 @@ export async function installModFromSource(
     };
     await saveState(state);
 
+    const installNote = healthNote(health);
     notify({
       title: `Installed ${modName}`,
-      body: `${source.owner}/${source.repo}`,
+      body: installNote ? `${source.owner}/${source.repo} · ${installNote}` : `${source.owner}/${source.repo}`,
       level: "success",
     });
 
@@ -1224,9 +1239,10 @@ export async function updateMod(name, state, { force = false } = {}) {
       state.mods[name] = nextMeta;
       await saveState(state);
 
+      const selfNote = healthNote(preHealth);
       notify({
         title: `Updated ${name}`,
-        body: inspection.commitSha ? `Commit ${inspection.commitSha.slice(0, 7)}` : undefined,
+        body: [inspection.commitSha ? `Commit ${inspection.commitSha.slice(0, 7)}` : null, selfNote].filter(Boolean).join(" · ") || undefined,
         level: "success",
       });
 
@@ -1286,9 +1302,10 @@ export async function updateMod(name, state, { force = false } = {}) {
     state.mods[name] = nextMeta;
     await saveState(state);
 
+    const updateNote = healthNote(health);
     notify({
       title: `Updated ${name}`,
-      body: effectiveSha ? `Commit ${effectiveSha.slice(0, 7)}` : undefined,
+      body: [effectiveSha ? `Commit ${effectiveSha.slice(0, 7)}` : null, updateNote].filter(Boolean).join(" · ") || undefined,
       level: "success",
     });
 
@@ -1661,9 +1678,10 @@ export async function restoreModBackup(name, entry, state) {
         lastError: health.ok ? null : health.output,
       };
       await saveState(state);
+      const selfRestoreNote = healthNote(health);
       notify({
         title: `Restored ${name}`,
-        body: entry.sha ? `From backup ${entry.sha.slice(0, 7)}` : "From previous-version backup",
+        body: [entry.sha ? `From backup ${entry.sha.slice(0, 7)}` : "From previous-version backup", selfRestoreNote].filter(Boolean).join(" · "),
         level: health.ok ? "info" : "warning",
       });
 
@@ -1698,9 +1716,10 @@ export async function restoreModBackup(name, entry, state) {
       lastError: health.ok ? null : health.output,
     };
     await saveState(state);
+    const restoreNote = healthNote(health);
     notify({
       title: `Restored ${name}`,
-      body: entry.sha ? `From backup ${entry.sha.slice(0, 7)}` : "From previous-version backup",
+      body: [entry.sha ? `From backup ${entry.sha.slice(0, 7)}` : "From previous-version backup", restoreNote].filter(Boolean).join(" · "),
       level: health.ok ? "info" : "warning",
     });
     return { ok: health.ok, health };
@@ -1898,9 +1917,13 @@ export async function enableMod(name, state) {
     await saveState(state);
   }
 
+  const enableParts = [];
+  if (keyConflicts.length > 0) enableParts.push(`${keyConflicts.length} key shortcut(s) skipped due to conflict`);
+  const enableNote = healthNote(health);
+  if (enableNote) enableParts.push(enableNote);
   notify({
     title: `Enabled ${name}`,
-    body: keyConflicts.length > 0 ? `${keyConflicts.length} key shortcut(s) skipped due to conflict` : undefined,
+    body: enableParts.length > 0 ? enableParts.join(" · ") : undefined,
     level: health.ok ? "success" : "warning",
   });
 

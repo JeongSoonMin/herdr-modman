@@ -33,6 +33,7 @@ import {
   deleteModBackup,
   enableMod,
   getAgentSyncStatus,
+  healthNote,
   installLayoutFromSource,
   installModFromSource,
   linkLayoutSource,
@@ -446,9 +447,10 @@ export default class Modman extends View {
       if (!res.ok) {
         this.statusMessage = { level: "error", text: res.error };
       } else {
+        const note = healthNote(res.health);
         this.statusMessage = {
           level: "success",
-          text: `Updated "${mod.name}" to ${shortSha(res.sha)}.`,
+          text: `Updated "${mod.name}" to ${shortSha(res.sha)}.${note ? ` ${note}` : ""}`,
         };
       }
     });
@@ -459,9 +461,12 @@ export default class Modman extends View {
       const res = await rollbackMod(mod.name, this.state);
       this.pendingForceUpdate = null;
       await this.reload();
+      const rollbackNote = res.ok ? healthNote(res.health) : "";
       this.statusMessage = {
         level: res.ok ? "info" : "warning",
-        text: res.ok ? `Rolled back "${mod.name}" to backup.` : `Rolled back "${mod.name}", check warning: ${res.health.output}`,
+        text: res.ok
+          ? `Rolled back "${mod.name}" to backup.${rollbackNote ? ` ${rollbackNote}` : ""}`
+          : `Rolled back "${mod.name}", check warning: ${res.health.output}`,
       };
     });
   }
@@ -472,10 +477,11 @@ export default class Modman extends View {
       this.pendingModBackupDelete = null;
       await this.reload();
       const shaNote = entry?.sha ? ` (${shortSha(entry.sha)})` : "";
+      const restoreCheckNote = res.ok ? healthNote(res.health) : "";
       this.statusMessage = {
         level: res.ok ? "success" : "warning",
         text: res.ok
-          ? `Restored "${mod.name}" from backup${shaNote}.`
+          ? `Restored "${mod.name}" from backup${shaNote}.${restoreCheckNote ? ` ${restoreCheckNote}` : ""}`
           : `Restored "${mod.name}", check warning: ${res.health.output}`,
       };
     });
@@ -503,7 +509,8 @@ export default class Modman extends View {
         const res = await enableMod(mod.name, this.state);
         const added = await addModToCurrentLayout(mod.name);
         detail = added.changed ? ` Added to layout "${added.layout}".` : "";
-        if (!res.health.ok) detail += ` Check warning: ${res.health.output}`;
+        const enableNote = healthNote(res.health);
+        if (enableNote) detail += ` ${enableNote}`;
       } else {
         await addModToCurrentLayout(mod.name);
       }
