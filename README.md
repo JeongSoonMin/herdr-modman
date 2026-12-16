@@ -45,7 +45,7 @@ No layout cloning or JSON editing is required—`modman` runs as an overlay moda
    ```sh
    herdr-app check ~/.config/herdr-app/mods/modman
    ```
-3. Open it once — from the Command Palette (`Cmd+Shift+P` → **Manage Mods (Modman)**) or with `herdr-app do mod.open --name modman`. On first open Modman registers its own global shortcut — `Cmd+Shift+X` on macOS, `ctrl-shift-x` elsewhere — in `~/.config/herdr-app/keys.json` when that chord is free. If the chord is already bound to something else it leaves that binding untouched and says so in the footer; you can then add a binding from the mod detail's **Keybindings** card.
+3. Open it once — from the Command Palette (`Cmd+Shift+P` → **Manage Mods (Modman)**) or with `herdr-app do mod.open --name modman`. On first open Modman registers its own global shortcut in `~/.config/herdr-app/keys.json` when that chord is free: `Cmd+Shift+X` on macOS, `Win+Shift+X` on Windows (Herdr spells the platform modifier `cmd` everywhere, so both are the same `cmd-shift-x` chord), `Ctrl+Shift+X` on Linux. If the chord is already bound to something else it leaves that binding untouched and says so in the footer; you can then add a binding from the mod detail's **Keybindings** card.
    - To bind it yourself (or pick a different chord), merge into the `global` section of `~/.config/herdr-app/keys.json`:
      ```json
      "global": { "cmd-shift-x": "mod.open:modman" }

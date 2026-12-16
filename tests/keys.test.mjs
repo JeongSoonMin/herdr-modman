@@ -202,3 +202,38 @@ test("keys.json IO round-trips and refuses to parse corrupt files", async () => 
   assert.equal(await fs.readFile(path, "utf8"), '{"global":{}}\n');
   await fs.rm(path, { force: true });
 });
+test("planLegacySelfChordMigration only moves Modman's own old registration", () => {
+  const opts = { modName: "modman", legacyChord: "ctrl-shift-x", chord: "cmd-shift-x" };
+
+  // The auto-registered old default migrates to the free new chord.
+  assert.deepEqual(
+    keys.planLegacySelfChordMigration({ global: { "ctrl-shift-x": "mod.open:modman" } }, opts),
+    { action: "migrate", binding: "mod.open:modman" },
+  );
+  // Object-form actions count as Modman's own registration too.
+  assert.deepEqual(
+    keys.planLegacySelfChordMigration({ global: { "ctrl-shift-x": { command: "mod.open", args: { name: "modman" } } } }, opts),
+    { action: "migrate", binding: "mod.open:modman" },
+  );
+
+  // A user-created or repurposed binding at the legacy chord is never touched.
+  assert.equal(keys.planLegacySelfChordMigration({ global: { "ctrl-shift-x": "command.palette" } }, opts).action, "skip");
+  assert.equal(keys.planLegacySelfChordMigration({ global: {} }, opts).action, "skip"); // removed on purpose — stays gone
+
+  // The new chord being taken by something else blocks the migration.
+  const conflict = keys.planLegacySelfChordMigration(
+    { global: { "ctrl-shift-x": "mod.open:modman", "cmd-shift-x": "command.palette" } },
+    opts,
+  );
+  assert.equal(conflict.action, "conflict");
+
+  // The new chord already opening Modman (manual keys.json merge) still migrates —
+  // the upsert is then a no-op that just cleans up the legacy duplicate.
+  assert.equal(
+    keys.planLegacySelfChordMigration({ global: { "ctrl-shift-x": "mod.open:modman", "cmd-shift-x": "mod.open:modman" } }, opts).action,
+    "migrate",
+  );
+
+  // Identical chords are a no-op plan.
+  assert.deepEqual(keys.planLegacySelfChordMigration({}, { ...opts, chord: opts.legacyChord }), { action: "skip" });
+});

@@ -200,6 +200,23 @@ export function planSelfOpenBinding(keysData, { modName, chord }) {
 }
 
 /**
+ * Plan moving Modman's own auto-registered shortcut off an old default chord
+ * (early Windows builds registered ctrl-shift-x before switching to the Win-key
+ * spelling). Only the mod's own registration qualifies: the legacy slot must still
+ * open <modName>, so a user-created or since-repurposed binding is never touched,
+ * and the target chord must be free or already open the same mod — anything else
+ * leaves both bindings alone. Pure; the caller mutates with applyRemoveBinding +
+ * applyUpsertBinding when the plan says "migrate".
+ */
+export function planLegacySelfChordMigration(keysData, { modName, legacyChord, chord }) {
+  if (!legacyChord || !chord || legacyChord === chord) return { action: "skip" };
+  if (!actionOpensMod(findBinding(keysData, "global", legacyChord), modName)) return { action: "skip" };
+  const target = findBinding(keysData, "global", chord);
+  if (target !== null && !actionOpensMod(target, modName)) return { action: "conflict", existing: target };
+  return { action: "migrate", binding: `mod.open:${modName}` };
+}
+
+/**
  * Other sections that register the same chord. Legal by design (the more
  * specific section wins), so this is informational — never a conflict.
  */

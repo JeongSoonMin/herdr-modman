@@ -11,6 +11,7 @@ import {
   parseActionInput,
   parseChordInput,
   parseSectionInput,
+  planLegacySelfChordMigration,
   planSelfOpenBinding,
   readKeysError,
   readKeysFile,
@@ -113,6 +114,11 @@ function formatKeyAction(action) {
 // Mirrors keys.js's private MODIFIER_TOKENS — used to ignore modifier-only
 // presses while the key field captures real chords from the keyboard.
 const CHORD_MODIFIER_TOKENS = new Set(["cmd", "ctrl", "control", "alt", "option", "shift"]);
+
+// The chord early Windows builds auto-registered before switching to the Win-key
+// spelling (Herdr spells the platform modifier "cmd" everywhere, so cmd-shift-x
+// fires on Win+Shift+X there). Only used to migrate that one old registration.
+const LEGACY_WINDOWS_SELF_CHORD = "ctrl-shift-x";
 
 // keys.json can be corrupt or mid-edit by hand; the mod detail shows the error
 // instead of crashing, and never overwrites a file it could not parse.
@@ -263,7 +269,10 @@ export default class Modman extends View {
   }
 
   selfOpenChord() {
-    return window()?.platform === "macos" ? "cmd-shift-x" : "ctrl-shift-x";
+    // Herdr spells the platform modifier "cmd" on every platform (gpui-kit.d.ts):
+    // a cmd-shift-x binding fires on Win+Shift+X on Windows, so macOS and Windows
+    // share that spelling; only Linux keeps Ctrl+Shift+X.
+    return window()?.platform === "linux" ? "ctrl-shift-x" : "cmd-shift-x";
   }
 
   /**
@@ -274,37 +283,70 @@ export default class Modman extends View {
    * is recorded in state so a binding the user removes on purpose stays removed.
    */
   async ensureSelfShortcut(cx) {
-    if (this.state?.settings?.selfKeybindAt) return;
-    const chord = this.selfOpenChord();
-    try {
-      const plan = planSelfOpenBinding(this.keysData, { modName: "modman", chord });
-      if (plan.action === "present") {
-        this.markSelfShortcutAt();
-      } else if (plan.action === "conflict") {
+    if (!this.state?.settings?.selfKeybindAt) {
+      const chord = this.selfOpenChord();
+      try {
+        const plan = planSelfOpenBinding(this.keysData, { modName: "modman", chord });
+        if (plan.action === "present") {
+          this.markSelfShortcutAt();
+        } else if (plan.action === "conflict") {
+          this.markSelfShortcutAt();
+          this.statusMessage = {
+            level: "warning",
+            text: `${chord} is already bound to ${formatKeyAction(plan.existing)} — open Modman from the Command Palette (search "Manage Mods") or add a binding in a mod's Keybindings card.`,
+          };
+        } else {
+          const outcome = await this.mutateKeysFile(cx, (data) =>
+            applyUpsertBinding(data, "global", chord, plan.binding)
+          );
+          this.keysData = outcome.data;
+          this.markSelfShortcutAt();
+          this.statusMessage = {
+            level: "success",
+            text: `Modman shortcut added: ${chord} — press it any time to open this window.`,
+          };
+        }
+      } catch (err) {
         this.markSelfShortcutAt();
         this.statusMessage = {
           level: "warning",
-          text: `${chord} is already bound to ${formatKeyAction(plan.existing)} — open Modman from the Command Palette (search "Manage Mods") or add a binding in a mod's Keybindings card.`,
+          text: `Could not add the Modman shortcut automatically (${String(err?.message ?? err)}). Open it from the Command Palette (search "Manage Mods").`,
         };
-      } else {
-        const outcome = await this.mutateKeysFile(cx, (data) =>
-          applyUpsertBinding(data, "global", chord, plan.binding)
-        );
-        this.keysData = outcome.data;
-        this.markSelfShortcutAt();
-        this.statusMessage = {
-          level: "success",
-          text: `Modman shortcut added: ${chord} — press it any time to open this window.`,
-        };
+      } finally {
+        await saveState(this.state);
       }
+      return;
+    }
+    await this.migrateLegacySelfChord(cx);
+  }
+
+  /**
+   * One-time migration for installs that already ran the first-open registration:
+   * early Windows builds auto-registered ctrl-shift-x, before selfOpenChord moved
+   * to the Win-key spelling. Moves just that binding when it is still Modman's own
+   * and the new chord is free — anything user-made stays untouched (and a removed
+   * binding is never re-added).
+   */
+  async migrateLegacySelfChord(cx) {
+    if (window()?.platform !== "windows") return;
+    const legacy = LEGACY_WINDOWS_SELF_CHORD;
+    const chord = this.selfOpenChord();
+    const plan = planLegacySelfChordMigration(this.keysData, { modName: "modman", legacyChord: legacy, chord });
+    if (plan.action !== "migrate") return;
+    try {
+      const outcome = await this.mutateKeysFile(cx, (data) =>
+        applyUpsertBinding(applyRemoveBinding(data, "global", legacy).data, "global", chord, plan.binding)
+      );
+      this.keysData = outcome.data;
+      this.statusMessage = {
+        level: "success",
+        text: `Modman shortcut updated for Windows: ${chord} (Win+Shift+X) now replaces ${legacy}.`,
+      };
     } catch (err) {
-      this.markSelfShortcutAt();
       this.statusMessage = {
         level: "warning",
-        text: `Could not add the Modman shortcut automatically (${String(err?.message ?? err)}). Open it from the Command Palette (search "Manage Mods").`,
+        text: `Could not update the Modman shortcut (${String(err?.message ?? err)}). The old binding still works.`,
       };
-    } finally {
-      await saveState(this.state);
     }
   }
 
