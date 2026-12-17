@@ -2708,6 +2708,9 @@ async function cloneLayoutFileViaGit(source, layoutName) {
     if (typeof text !== "string") {
       throw new Error(`${source.subpath} is in the clone but could not be read`);
     }
+    if (!text.trim()) {
+      throw new Error(`${source.subpath} is in the clone but empty`);
+    }
     const headRes = await exec("git", ["rev-parse", "HEAD"], { cwd: cloneDir, timeout: 10000 }).catch(() => null);
     const sha = headRes?.code === 0 ? String(headRes.stdout ?? "").trim().toLowerCase() : null;
     return { content: text, sha: sha && /^[0-9a-f]{40}$/.test(sha) ? sha : null };

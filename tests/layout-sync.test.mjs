@@ -161,6 +161,66 @@ test("git clone fallback downloads the layout file when both HTTP paths fail", a
   });
 });
 
+test("an API 200 with empty content falls through to the raw CDN instead of aborting", async () => {
+  // The Windows report: the contents API answered OK but the decoded content
+  // was empty, and the old code treated that as a successful download — the
+  // chain stopped there and sync died with "every download path returned
+  // empty content" without ever trying raw or git.
+  await withHome(async (home) => {
+    writeLiveLayout(home, "jesomi-cozy");
+    const calls = [];
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      calls.push(u);
+      if (u.startsWith("https://api.github.com/")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ encoding: "base64", content: "" }),
+        };
+      }
+      if (u.startsWith("https://raw.githubusercontent.com/")) {
+        return { ok: true, status: 200, text: async () => LAYOUT_BODY };
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    };
+    const state = linkedState("jesomi-cozy");
+    const res = await syncLayoutSource("jesomi-cozy", state);
+    assert.equal(res.sha, null); // raw path → no sha from the API
+    const written = fs.readFileSync(path.join(home, "layouts", "jesomi-cozy.json"), "utf8");
+    assert.equal(JSON.parse(written).upstream, "v9");
+    assert.ok(calls.some((u) => u.startsWith("https://raw.githubusercontent.com/")), "raw must be attempted after the empty API body");
+  });
+});
+
+test("empty content from every path lists each stage's diagnosis", async () => {
+  await withHome(async (home) => {
+    writeLiveLayout(home, "jesomi-cozy");
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.startsWith("https://api.github.com/")) {
+        return { ok: true, status: 200, json: async () => ({ encoding: "base64", content: "" }) };
+      }
+      if (u.startsWith("https://raw.githubusercontent.com/")) {
+        return { ok: true, status: 200, text: async () => "   " };
+      }
+      throw new Error(`unexpected fetch: ${u}`);
+    };
+    stub.failCommands.add("git");
+    const state = linkedState("jesomi-cozy");
+    await assert.rejects(
+      () => syncLayoutSource("jesomi-cozy", state),
+      (err) => {
+        assert.match(err.message, /API: GitHub API returned empty content .* \(content field length 0\)/);
+        assert.match(err.message, /raw: raw\.githubusercontent\.com returned empty content/);
+        assert.match(err.message, /git: git is not on PATH/);
+        return true;
+      },
+    );
+    assert.equal(JSON.parse(fs.readFileSync(path.join(home, "layouts", "jesomi-cozy.json"), "utf8")).local, true);
+  });
+});
+
 test("a clone that exits 0 without the file reports what the checkout contains", async () => {
   await withHome(async (home) => {
     writeLiveLayout(home, "jesomi-cozy");

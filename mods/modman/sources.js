@@ -317,7 +317,20 @@ export async function fetchRepoFileContent(source) {
   if (data?.encoding !== "base64" || typeof data.content !== "string") {
     throw new Error("GitHub API did not return file content.");
   }
-  return Buffer.from(data.content, "base64").toString("utf8");
+  // GitHub returns base64 with newlines; normalize before decoding so runtimes
+  // whose Buffer polyfill does not strip whitespace still decode it.
+  const text = Buffer.from(data.content.replace(/\s+/g, ""), "base64").toString("utf8");
+  if (!text.trim()) {
+    // "OK" response, empty after decode: either GitHub sent empty content or
+    // this runtime's base64 decode misbehaves (observed on a Windows install
+    // where mod flows never touched this path). Treat it as a stage failure —
+    // NOT a successful download — so callers fall through to the next path,
+    // and carry the raw field length so the two causes can be told apart.
+    throw new Error(
+      `GitHub API returned empty content for ${source.owner}/${source.repo}/${source.subpath} (content field length ${data.content.length})`
+    );
+  }
+  return text;
 }
 
 // Second download path for single files: the raw CDN. It has no API quota and
@@ -335,7 +348,14 @@ export async function fetchRepoFileRaw(source) {
   if (!res.ok) {
     throw new Error(`raw.githubusercontent.com returned ${res.status} for ${source.owner}/${source.repo}/${source.subpath}`);
   }
-  return await res.text();
+  const text = await res.text();
+  if (!text.trim()) {
+    // Same rule as the contents API: an empty body is a stage failure, not a
+    // download, so the chain falls through to the git clone instead of writing
+    // an empty layout file.
+    throw new Error(`raw.githubusercontent.com returned empty content for ${source.owner}/${source.repo}/${source.subpath}`);
+  }
+  return text;
 }
 
 async function fetchIncomingCommits(owner, repo, installedSha, remoteSha, subpath = null) {
