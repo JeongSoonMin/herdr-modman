@@ -29,6 +29,7 @@ import {
   cloneAndInspectRepo,
   detectGitSource,
   fetchRepoFileContent,
+  fetchRepoFileRaw,
   fetchSubpathLatestSha,
   inspectLayoutRepo,
   isGitAvailable,
@@ -2673,6 +2674,48 @@ export async function restoreLayoutBackup(layoutName, fileName, state) {
   return { name: layoutName, restoredFrom: fileName };
 }
 
+// Last-resort layout download: shallow-clone and read the file out of the
+// checkout — the only path that reaches private repos via the user's git
+// credentials. Verifies the file is actually present afterwards: a clone that
+// exits 0 without producing the checkout (timed-out or stubbed shells) must
+// report what the clone directory really contains, not a bare "could not
+// download" that hides the real failure. Also captures the checkout's HEAD sha
+// so a sync can establish its tracking baseline even when the GitHub API is
+// unreachable. Returns { content, sha }.
+async function cloneLayoutFileViaGit(source, layoutName) {
+  if (!(await isGitAvailable().catch(() => false))) {
+    throw new Error("git is not on PATH");
+  }
+  const cloneDir = joinPath(tmpRoot(), `layout-${layoutName}-${Date.now()}`);
+  try {
+    const args = ["clone", "--depth", "1"];
+    if (source.branch) args.push("--branch", source.branch);
+    args.push(source.repoUrl, cloneDir);
+    const r = await exec("git", args, { timeout: 60000 });
+    if (r.code !== 0) {
+      throw new Error((r.stderr || r.stdout || `git clone exited ${r.code}`).trim());
+    }
+    const clonedFile = joinPath(cloneDir, source.subpath);
+    if (!(await fs.exists(clonedFile).catch(() => false))) {
+      const rootEntries = await fs.readdir(cloneDir).catch(() => null);
+      throw new Error(
+        rootEntries
+          ? `git clone exited 0 but ${source.subpath} is not in the checkout (clone root contains: ${rootEntries.slice(0, 12).join(", ") || "nothing"})`
+          : `git clone exited 0 but ${source.subpath} is not in the checkout and the clone directory is unreadable`
+      );
+    }
+    const text = await readTextFile(clonedFile);
+    if (typeof text !== "string") {
+      throw new Error(`${source.subpath} is in the clone but could not be read`);
+    }
+    const headRes = await exec("git", ["rev-parse", "HEAD"], { cwd: cloneDir, timeout: 10000 }).catch(() => null);
+    const sha = headRes?.code === 0 ? String(headRes.stdout ?? "").trim().toLowerCase() : null;
+    return { content: text, sha: sha && /^[0-9a-f]{40}$/.test(sha) ? sha : null };
+  } finally {
+    await removeDirRecursive(cloneDir).catch(() => {});
+  }
+}
+
 export async function syncLayoutSource(name, state) {
   const { shippedLayouts } = await readShippedRegistry();
   if (shippedLayouts.has(name)) {
@@ -2690,29 +2733,48 @@ export async function syncLayoutSource(name, state) {
     throw new Error(`Layout file not found: ${filePath}`);
   }
 
-  // Download the layout JSON from upstream (REST contents API first, then a
-  // shallow clone as fallback for rate limits or private repos with git creds).
+  // Download the layout JSON from upstream through three independent paths:
+  // the REST contents API, the raw CDN (no API quota, no git needed), and a
+  // shallow clone (private repos with git creds). Every stage failure is
+  // recorded — a chain that swallows its errors makes "Could not download"
+  // impossible to diagnose, so the thrown message carries all of them and the
+  // full detail also lands in state.layouts[name].lastError, which the layout
+  // detail view renders under "Last error".
+  const failures = [];
   let content = null;
+  let cloneSha = null;
   try {
     content = await fetchRepoFileContent(source);
   } catch (err) {
-    if (!(await isGitAvailable().catch(() => false))) throw err;
-    const cloneDir = joinPath(tmpRoot(), `layout-${name}-${Date.now()}`);
+    failures.push(`API: ${err?.message ?? err}`);
     try {
-      const args = ["clone", "--depth", "1"];
-      if (source.branch) args.push("--branch", source.branch);
-      args.push(source.repoUrl, cloneDir);
-      const r = await exec("git", args, { timeout: 60000 });
-      if (r.code !== 0) {
-        throw new Error((r.stderr || r.stdout || `git clone failed (${r.code})`).trim());
+      content = await fetchRepoFileRaw(source);
+    } catch (err2) {
+      failures.push(`raw: ${err2?.message ?? err2}`);
+      try {
+        const viaClone = await cloneLayoutFileViaGit(source, name);
+        content = viaClone.content;
+        cloneSha = viaClone.sha;
+      } catch (err3) {
+        failures.push(`git: ${err3?.message ?? err3}`);
       }
-      content = await readTextFile(joinPath(cloneDir, source.subpath));
-    } finally {
-      await removeDirRecursive(cloneDir).catch(() => {});
     }
   }
+
   if (typeof content !== "string" || !content.trim()) {
-    throw new Error(`Could not download ${source.subpath} from ${source.owner}/${source.repo}.`);
+    const detail = failures.length > 0
+      ? failures.join(" · ")
+      : "every download path returned empty content";
+    if (!state.layouts || typeof state.layouts !== "object") state.layouts = {};
+    state.layouts[name] = {
+      ...(state.layouts[name] ?? {}),
+      lastCheckedAt: Date.now(),
+      lastError: `Sync download failed — ${detail}`,
+    };
+    await saveState(state).catch(() => {});
+    throw new Error(
+      `Could not download ${source.subpath} from ${source.owner}/${source.repo} — ${detail}`
+    );
   }
 
   // Validate before touching the live file.
@@ -2751,7 +2813,10 @@ export async function syncLayoutSource(name, state) {
   }
   await fs.writeFile(filePath, content.endsWith("\n") ? content : `${content}\n`);
 
-  const freshSha = await fetchSubpathLatestSha(source).catch(() => null);
+  // Baseline for future update checks: the clone's HEAD sha when the download
+  // came through git, otherwise the API's path-scoped latest (null when the
+  // API is unreachable — the next check will fill it in).
+  const freshSha = cloneSha ?? (await fetchSubpathLatestSha(source).catch(() => null));
   if (!state.layouts || typeof state.layouts !== "object") state.layouts = {};
   state.layouts[name] = {
     ...meta,

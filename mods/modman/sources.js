@@ -320,6 +320,24 @@ export async function fetchRepoFileContent(source) {
   return Buffer.from(data.content, "base64").toString("utf8");
 }
 
+// Second download path for single files: the raw CDN. It has no API quota and
+// needs no git, so it rescues syncs where the contents API is rate-limited or
+// unreachable. `HEAD` resolves to the repository's default branch, which is
+// what a branch-less source wants.
+export async function fetchRepoFileRaw(source) {
+  if (!source?.owner || !source?.repo || !source.subpath) {
+    throw new Error("A repository subpath is required to download a file.");
+  }
+  const ref = source.branch ?? "HEAD";
+  const encodedPath = String(source.subpath).split("/").map(encodeURIComponent).join("/");
+  const url = `https://raw.githubusercontent.com/${source.owner}/${source.repo}/${encodeURIComponent(ref)}/${encodedPath}`;
+  const res = await fetch(url, { headers: { "User-Agent": "herdr-modman" } });
+  if (!res.ok) {
+    throw new Error(`raw.githubusercontent.com returned ${res.status} for ${source.owner}/${source.repo}/${source.subpath}`);
+  }
+  return await res.text();
+}
+
 async function fetchIncomingCommits(owner, repo, installedSha, remoteSha, subpath = null) {
   try {
     if (subpath) {
