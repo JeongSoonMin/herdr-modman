@@ -4,7 +4,7 @@ import { register } from "node:module";
 
 register("./herdr-hook.mjs", import.meta.url);
 const stub = await import("./herdr-stub.mjs");
-const { switchActiveLayout, checkModHealth, healthNote } = await import("../mods/modman/herdr-ops.js");
+const { switchActiveLayout, checkModHealth, healthNote, attachModToLayout } = await import("../mods/modman/herdr-ops.js");
 
 test("checkModHealth reports missingCli when no herdr-app binary can run", async () => {
   // Windows installs often have no `herdr-app` CLI on PATH; the update flows must then
@@ -43,4 +43,66 @@ test("switchActiveLayout rejects empty or non-string names without dispatching",
   assert.throws(() => switchActiveLayout("   "), /name is required/);
   assert.throws(() => switchActiveLayout(null), /name is required/);
   assert.equal(stub.runCalls.length, 0);
+});
+
+// Re-enabling a mod must not hand the layout a foreign template block id: the
+// layout's panel tabs / palette / keybindings select the block by its original
+// id ("files"), while another layout's template may carry "files-2".
+function stackLayout() {
+  return {
+    type: "root",
+    children: [
+      {
+        id: "panel-body",
+        type: "stack",
+        active: "changes",
+        children: [{ id: "changes", type: "block", content: { mod: "changes" } }],
+      },
+    ],
+  };
+}
+
+const foreignTemplate = {
+  layout: "jesomi-cozy",
+  parentId: "panel-body",
+  node: { id: "files-2", type: "block", content: { mod: "files-editor", props: { bare: true } } },
+};
+
+test("attachModToLayout prefers the remembered block id over a foreign template id", () => {
+  const res = attachModToLayout(stackLayout(), "files-editor", {
+    templates: [foreignTemplate],
+    preferredId: "files",
+  });
+  assert.equal(res.changed, true);
+  assert.equal(res.blockId, "files");
+  const pushed = res.updatedLayout.children[0].children.at(-1);
+  assert.equal(pushed.id, "files");
+  assert.equal(pushed.content.mod, "files-editor");
+});
+
+test("attachModToLayout keeps the template id when no remembered id is given", () => {
+  const res = attachModToLayout(stackLayout(), "files-editor", { templates: [foreignTemplate] });
+  assert.equal(res.changed, true);
+  assert.equal(res.blockId, "files-2");
+});
+
+test("attachModToLayout falls back to the template id when the remembered one is taken", () => {
+  const layout = stackLayout();
+  layout.children[0].children.push({ id: "files", type: "block", content: { mod: "something-else" } });
+  const res = attachModToLayout(layout, "files-editor", { templates: [foreignTemplate], preferredId: "files" });
+  assert.equal(res.changed, true);
+  assert.equal(res.blockId, "files-2");
+});
+
+test("attachModToLayout prefers the remembered id on the container path too", () => {
+  const res = attachModToLayout(stackLayout(), "files-editor", { templates: [], preferredId: "files" });
+  assert.equal(res.changed, true);
+  assert.equal(res.blockId, "files");
+  assert.equal(res.parentId, "panel-body");
+});
+
+test("attachModToLayout still prefers the palette id over the mod name without a remembered id", () => {
+  const res = attachModToLayout(stackLayout(), "files-editor", { templates: [], paletteId: "files" });
+  assert.equal(res.changed, true);
+  assert.equal(res.blockId, "files");
 });

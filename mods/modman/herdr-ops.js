@@ -2027,21 +2027,37 @@ export function attachModToLayout(layoutObj, modName, options = {}) {
 
   const clone = cloneJson(layoutObj);
 
+  // The block id this layout's own controls expect (panel tabs, palette entries
+  // and keybindings select the block by id). Templates copied from another layout
+  // often carry a duplicated id ("files-2"); reusing that here leaves those controls
+  // pointing at a block that no longer exists, so prefer the remembered id when free.
+  const preferred = typeof options.preferredId === "string" && options.preferredId.trim()
+    ? options.preferredId.trim()
+    : null;
+
   // 1) Reuse the placement another layout already uses for this mod (e.g. a
   //    sidebar list or the panel stack), keeping block id and sizing intact so
   //    palette toggles and tab-bar buttons keep working after the add.
   const usableTemplates = (options.templates ?? []).filter(
     (tpl) => tpl?.node && typeof tpl.parentId === "string" && tpl.parentId,
   );
-  for (const tpl of usableTemplates) {
+  const orderedTemplates = preferred
+    ? [...usableTemplates].sort((a, b) => Number(b.node?.id === preferred) - Number(a.node?.id === preferred))
+    : usableTemplates;
+  for (const tpl of orderedTemplates) {
     const parent = findNodeById(clone, tpl.parentId);
     if (!parent || !Array.isArray(parent.children)) continue;
     const node = cloneJson(tpl.node);
     node.type = "block";
     node.content = { ...(node.content ?? {}), mod: modName };
-    const preferred = typeof node.id === "string" && node.id ? node.id : modName;
-    if (typeof node.id !== "string" || !node.id || collectAllBlockIds(clone).has(node.id)) {
-      node.id = uniqueBlockIdFrom(clone, preferred);
+    const taken = collectAllBlockIds(clone);
+    if (preferred && !taken.has(preferred)) {
+      node.id = preferred;
+    } else {
+      const fallback = typeof node.id === "string" && node.id ? node.id : modName;
+      if (typeof node.id !== "string" || !node.id || taken.has(node.id)) {
+        node.id = uniqueBlockIdFrom(clone, preferred ?? fallback);
+      }
     }
     parent.children.push(node);
     return { changed: true, updatedLayout: clone, blockId: node.id, parentId: tpl.parentId, placement: "template" };
@@ -2061,7 +2077,10 @@ export function attachModToLayout(layoutObj, modName, options = {}) {
   for (const containerId of ["sidebar-lists", "panel-body"]) {
     const parent = findNodeById(clone, containerId);
     if (!parent || !Array.isArray(parent.children)) continue;
-    const blockId = hint && !collectAllBlockIds(clone).has(hint) ? hint : uniqueBlockIdFrom(clone, modName);
+    const taken = collectAllBlockIds(clone);
+    const blockId = preferred && !taken.has(preferred)
+      ? preferred
+      : hint && !taken.has(hint) ? hint : uniqueBlockIdFrom(clone, modName);
     parent.children.push({ type: "block", content: { mod: modName }, id: blockId });
     return { changed: true, updatedLayout: clone, blockId, parentId: containerId, placement: "container" };
   }
@@ -2087,7 +2106,7 @@ async function readActiveEditableLayout(shippedLayouts) {
   return { name, filePath: lay.filePath, data: lay.data };
 }
 
-export async function addModToCurrentLayout(name) {
+export async function addModToCurrentLayout(name, state = null) {
   const { shippedMods, shippedLayouts } = await readShippedRegistry();
   if (shippedMods.has(name)) throw new Error(`"${name}" is a shipped Herdr mod.`);
 
@@ -2104,7 +2123,11 @@ export async function addModToCurrentLayout(name) {
   const allLayouts = await readAllLayouts();
   const templates = findModBlockTemplates(allLayouts, name, lay.name, shippedLayouts);
   const paletteId = await readPaletteBlockId(modDir);
-  const res = attachModToLayout(lay.data, name, { templates, paletteId });
+  // The id this layout had before the block was removed (recorded by
+  // removeModFromCurrentLayout). Preferred over foreign template ids so the
+  // layout's panel buttons / palette / keybindings keep finding the block.
+  const remembered = state?.removals?.[lay.name]?.[name];
+  const res = attachModToLayout(lay.data, name, { templates, paletteId, preferredId: remembered?.id ?? null });
   if (res.reason === "already-present") return { changed: false, layout: lay.name };
   if (res.reason === "container-missing") {
     throw new Error(
@@ -2115,6 +2138,10 @@ export async function addModToCurrentLayout(name) {
     throw new Error(`Cannot add "${name}" to layout "${lay.name}": the layout has no placeable container.`);
   }
   await writeJsonFile(lay.filePath, res.updatedLayout);
+  if (res.changed && remembered && state?.removals?.[lay.name]) {
+    delete state.removals[lay.name][name];
+    await saveState(state);
+  }
   notify({
     title: `Added ${name} to ${lay.name}`,
     body: res.parentId ? `Placed as #${res.blockId} inside ${res.parentId}.` : "New block appended at the root — rearrange it in Herdr if needed.",
@@ -2123,7 +2150,7 @@ export async function addModToCurrentLayout(name) {
   return { changed: true, layout: lay.name, blockId: res.blockId, parentId: res.parentId };
 }
 
-export async function removeModFromCurrentLayout(name) {
+export async function removeModFromCurrentLayout(name, state = null) {
   const { shippedMods, shippedLayouts } = await readShippedRegistry();
   if (shippedMods.has(name)) throw new Error(`"${name}" is a shipped Herdr mod and cannot be removed.`);
 
@@ -2134,6 +2161,15 @@ export async function removeModFromCurrentLayout(name) {
   }
   if (!detached.changed) return { changed: false, layout: lay.name };
   await writeJsonFile(lay.filePath, detached.updatedLayout);
+  // Remember the block id so re-enabling restores exactly the id this layout's
+  // controls expect, instead of whatever id a foreign template carries.
+  const block = detached.removals.find((r) => r.kind === "block" && r.node?.content?.mod === name);
+  if (block && state) {
+    if (!state.removals || typeof state.removals !== "object") state.removals = {};
+    if (!state.removals[lay.name] || typeof state.removals[lay.name] !== "object") state.removals[lay.name] = {};
+    state.removals[lay.name][name] = { id: block.node?.id ?? null, parentId: block.parentId ?? null };
+    await saveState(state);
+  }
   notify({
     title: `Removed ${name} from ${lay.name}`,
     body: "The mod files stay installed — enable it again any time.",

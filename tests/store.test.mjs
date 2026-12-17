@@ -181,3 +181,20 @@ test("atomicSwapDir escapes single quotes in Windows paths", async () => {
     stub.setPlatformOverride(null);
   }
 });
+test("removals survive a save/load round trip and default to {}", async () => {
+  const state = {
+    mods: {},
+    layouts: {},
+    disabled: {},
+    removals: { "jesomi-diary": { "files-editor": { id: "files", parentId: "panel-body" } } },
+    settings: { autoCheck: true, lastAutoCheckAt: null },
+  };
+  await saveState(state);
+  const loaded = await loadState();
+  assert.deepEqual(loaded.removals, state.removals);
+
+  // Older state files carry no removals map; loading must not crash or invent one.
+  await fs.writeFile(join(appHome(), "data", "modman", "state.json"), JSON.stringify({ version: 1, mods: {} }));
+  const legacy = await loadState();
+  assert.deepEqual(legacy.removals, {});
+});

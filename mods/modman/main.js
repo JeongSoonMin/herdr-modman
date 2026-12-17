@@ -546,15 +546,15 @@ export default class Modman extends View {
     this.runTask(cx, `${willRemove ? "Removing" : "Adding"} ${mod.name}…`, async (cx) => {
       let detail = "";
       if (willRemove) {
-        await removeModFromCurrentLayout(mod.name);
+        await removeModFromCurrentLayout(mod.name, this.state);
       } else if (!mod.enabled) {
         const res = await enableMod(mod.name, this.state);
-        const added = await addModToCurrentLayout(mod.name);
+        const added = await addModToCurrentLayout(mod.name, this.state);
         detail = added.changed ? ` Added to layout "${added.layout}".` : "";
         const enableNote = healthNote(res.health);
         if (enableNote) detail += ` ${enableNote}`;
       } else {
-        await addModToCurrentLayout(mod.name);
+        await addModToCurrentLayout(mod.name, this.state);
       }
       await this.reload();
       this.selectedName = mod.name;

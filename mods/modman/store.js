@@ -234,6 +234,10 @@ export function defaultState() {
     mods: {},
     layouts: {},
     disabled: {},
+    // Block ids removed from a layout by modman, keyed layout → mod. Re-enabling
+    // reuses the remembered id so the layout's panel buttons / palette /
+    // keybindings keep finding the block (foreign templates carry duplicates).
+    removals: {},
     settings: defaultSettings(),
   };
 }
@@ -298,6 +302,7 @@ export async function loadState() {
     mods: parsed?.mods && typeof parsed.mods === "object" ? parsed.mods : {},
     layouts: parsed?.layouts && typeof parsed.layouts === "object" ? parsed.layouts : {},
     disabled: parsed?.disabled && typeof parsed.disabled === "object" ? parsed.disabled : {},
+    removals: parsed?.removals && typeof parsed.removals === "object" ? parsed.removals : {},
     settings: {
       ...defaultSettings(),
       autoCheck: rawSettings.autoCheck !== false,
@@ -314,6 +319,7 @@ export async function saveState(state) {
     mods: state?.mods ?? {},
     layouts: state?.layouts && typeof state.layouts === "object" ? state.layouts : {},
     disabled: state?.disabled ?? {},
+    removals: state?.removals && typeof state.removals === "object" ? state.removals : {},
     settings: {
       ...defaultSettings(),
       ...(state?.settings ?? {}),
