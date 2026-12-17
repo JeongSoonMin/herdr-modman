@@ -28,6 +28,7 @@ import {
   checkRemoteUpdate,
   cloneAndInspectRepo,
   detectGitSource,
+  fetchRepoFileBuffer,
   fetchRepoFileContent,
   fetchRepoFileRaw,
   fetchSubpathLatestSha,
@@ -231,6 +232,112 @@ export function collectLayoutRefs(layoutObj) {
   };
   visit(layoutObj);
   return entries;
+}
+
+// Layouts can reference files beyond the layout JSON itself: themes
+// (themes/<name>.json via the root "theme" object), background images
+// ("background.image" plus wallpaper-option "set" patches) and preview images.
+// Installing only the JSON on a fresh machine leaves those references dangling —
+// the layout then renders with a default-theme fallback and a magenta
+// placeholder backdrop. These helpers collect the references and materialize
+// them from the source repository (clone on install, upstream on sync).
+export function collectLayoutAssetRefs(layoutObj) {
+  const imagePaths = new Set();
+  const themeNames = new Set();
+  const IMAGE_EXT = /\.(png|jpe?g|svg|webp|gif|avif)$/i;
+  const NAME_RE = /^[A-Za-z0-9._-]+$/;
+
+  const addThemeName = (value) => {
+    if (typeof value === "string" && NAME_RE.test(value)) themeNames.add(value);
+  };
+
+  const walk = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const v of node) walk(v);
+      return;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (typeof v === "string") {
+        if ((k === "image" || k === "preview") && IMAGE_EXT.test(v) && !v.includes("..")) {
+          imagePaths.add(v);
+        } else if (k === "theme") {
+          addThemeName(v);
+        }
+      } else if (v && typeof v === "object") {
+        if (k === "theme" && !Array.isArray(v)) {
+          for (const tv of Object.values(v)) addThemeName(tv);
+        }
+        walk(v);
+      }
+    }
+  };
+  walk(layoutObj);
+  return { imagePaths: [...imagePaths], themeNames: [...themeNames] };
+}
+
+async function writeAssetToAppHome(destRel, bytes) {
+  const dest = joinPath(appHome(), destRel);
+  const parent = destRel.includes("/") ? destRel.slice(0, destRel.lastIndexOf("/")) : "";
+  if (parent) await fs.mkdir(joinPath(appHome(), parent), { recursive: true });
+  await fs.writeFile(dest, bytes);
+}
+
+// Copy a layout's referenced theme/background/preview files out of a cloned
+// repo into appHome. Repo wins over existing local copies: the repo is the
+// install source. Returns { copied, missing } (appHome-/repo-relative paths).
+export async function copyLayoutAssetsFromClone(parsedLayout, cloneDir) {
+  const { imagePaths, themeNames } = collectLayoutAssetRefs(parsedLayout);
+  const copied = [];
+  const missing = [];
+  const put = async (repoRel, destRel) => {
+    try {
+      const buf = await fs.readFile(joinPath(cloneDir, repoRel));
+      await writeAssetToAppHome(destRel, buf);
+      copied.push(destRel);
+    } catch {
+      missing.push(repoRel);
+    }
+  };
+  for (const rel of imagePaths) await put(rel, rel);
+  for (const name of themeNames) await put(`themes/${name}.json`, `themes/${name}.json`);
+  return { copied, missing };
+}
+
+// Fetch a layout's referenced assets from upstream and overwrite the local
+// copies (sync semantics: upstream wins). Best-effort: a failed fetch leaves
+// the existing file untouched and is reported in the result.
+async function fetchLayoutAssetsFromUpstream(parsedLayout, source) {
+  const { imagePaths, themeNames } = collectLayoutAssetRefs(parsedLayout);
+  const updated = [];
+  const failed = [];
+  const get = async (repoRel, destRel) => {
+    try {
+      const buf = await fetchRepoFileBuffer({ ...source, subpath: repoRel });
+      await writeAssetToAppHome(destRel, buf);
+      updated.push(destRel);
+    } catch {
+      failed.push(repoRel);
+    }
+  };
+  for (const rel of imagePaths) await get(rel, rel);
+  for (const name of themeNames) await get(`themes/${name}.json`, `themes/${name}.json`);
+  return { updated, failed };
+}
+
+// Mods the layout references but that are not installed (neither in appHome/mods
+// nor shipped). Surfaced in install/sync notifications so a half-installed
+// layout is diagnosable instead of silently degraded.
+async function missingModRefsForLayout(parsedLayout) {
+  const { shippedMods } = await readShippedRegistry();
+  const names = [...new Set(collectLayoutRefs(parsedLayout).map((e) => e.mod))];
+  const missing = [];
+  for (const m of names) {
+    if (shippedMods.has(m)) continue;
+    const ok = await fs.exists(joinPath(appHome(), "mods", m, "mod.json")).catch(() => false);
+    if (!ok) missing.push(m);
+  }
+  return missing;
 }
 
 // Like actionReferencesMod but against a pre-built token set (mod names +
@@ -2832,9 +2939,28 @@ export async function syncLayoutSource(name, state) {
   };
   await saveState(state);
 
+  // Keep referenced assets (themes, backgrounds, previews) in step with
+  // upstream. Best-effort: a failed fetch leaves the local file untouched and
+  // is reported in the notification.
+  let assetNote = "";
+  try {
+    const assets = await fetchLayoutAssetsFromUpstream(parsed, source);
+    const missingMods = await missingModRefsForLayout(parsed).catch(() => []);
+    const bits = [];
+    if (assets.updated.length > 0) bits.push(`${assets.updated.length} asset(s) updated`);
+    if (assets.failed.length > 0) bits.push(`${assets.failed.length} asset(s) failed`);
+    if (missingMods.length > 0) bits.push(`missing mods: ${missingMods.join(", ")}`);
+    if (bits.length > 0) assetNote = bits.join(" · ");
+  } catch {
+    // asset sync must never fail the layout sync itself
+  }
+
+  const shaNote = state.layouts[name].installedSha
+    ? `Commit ${state.layouts[name].installedSha.slice(0, 7)}`
+    : "";
   notify({
     title: `Synced layout ${name}`,
-    body: state.layouts[name].installedSha ? `Commit ${state.layouts[name].installedSha.slice(0, 7)}` : undefined,
+    body: [shaNote, assetNote].filter(Boolean).join(" · ") || undefined,
     level: "success",
   });
   return { sha: state.layouts[name].installedSha };
@@ -2998,13 +3124,29 @@ export async function installLayoutFromSource(rawInput, state, { chosenSubpath =
       sha: effectiveSha,
     }).catch(() => {});
 
+    // Materialize referenced assets (themes, backgrounds, previews) from the
+    // clone — installing only the layout JSON used to leave them dangling on
+    // fresh machines (magenta placeholder backdrop + default-theme fallback).
+    const assets = await copyLayoutAssetsFromClone(parsed, inspection.cloneDir);
+    const missingMods = await missingModRefsForLayout(parsed).catch(() => []);
+    const bits = [`${source.owner}/${source.repo} · ${subpath}`];
+    if (assets.copied.length > 0) bits.push(`${assets.copied.length} asset(s) installed`);
+    if (assets.missing.length > 0) bits.push(`${assets.missing.length} asset ref(s) not in repo`);
+    if (missingMods.length > 0) bits.push(`missing mods: ${missingMods.join(", ")}`);
+
     notify({
       title: `Installed layout ${name}`,
-      body: `${source.owner}/${source.repo} · ${subpath}`,
+      body: bits.join(" · "),
       level: "success",
     });
 
-    return { needsChoice: false, name, viaApi: inspection.viaApi };
+    return {
+      needsChoice: false,
+      name,
+      viaApi: inspection.viaApi,
+      assets,
+      missingMods,
+    };
   } finally {
     await removeDirRecursive(inspection.cloneDir).catch(() => {});
   }

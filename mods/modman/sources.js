@@ -358,6 +358,50 @@ export async function fetchRepoFileRaw(source) {
   return text;
 }
 
+// Binary-capable single-file download for layout assets (background PNGs, etc.):
+// the contents API (base64) first, then the raw CDN. Unlike fetchRepoFileContent
+// and fetchRepoFileRaw — which decode as text and would corrupt binary files —
+// this returns the bytes untouched.
+export async function fetchRepoFileBuffer(source) {
+  if (!source?.owner || !source?.repo || !source.subpath) {
+    throw new Error("A repository subpath is required to download a file.");
+  }
+  const encodedPath = String(source.subpath).split("/").map(encodeURIComponent).join("/");
+  const ref = source.branch ? `?ref=${encodeURIComponent(source.branch)}` : "";
+  try {
+    const res = await fetch(
+      `https://api.github.com/repos/${source.owner}/${source.repo}/contents/${encodedPath}${ref}`,
+      { headers: await ghHeaders() }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.encoding === "base64" && typeof data.content === "string") {
+        const buf = Buffer.from(data.content.replace(/\s+/g, ""), "base64");
+        if (buf.length > 0) return buf;
+      }
+    }
+  } catch {
+    // fall through to the raw CDN
+  }
+  const rawRef = source.branch ?? "HEAD";
+  const rawRes = await fetch(
+    `https://raw.githubusercontent.com/${source.owner}/${source.repo}/${encodeURIComponent(rawRef)}/${encodedPath}`,
+    { headers: { "User-Agent": "herdr-modman" } }
+  );
+  if (!rawRes.ok) {
+    throw new Error(
+      `Could not download ${source.owner}/${source.repo}/${source.subpath} from the API or the raw CDN`
+    );
+  }
+  const buf = Buffer.from(await rawRes.arrayBuffer());
+  if (buf.length === 0) {
+    throw new Error(
+      `raw.githubusercontent.com returned empty content for ${source.owner}/${source.repo}/${source.subpath}`
+    );
+  }
+  return buf;
+}
+
 async function fetchIncomingCommits(owner, repo, installedSha, remoteSha, subpath = null) {
   try {
     if (subpath) {
