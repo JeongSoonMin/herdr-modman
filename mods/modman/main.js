@@ -220,6 +220,18 @@ export default class Modman extends View {
     this.runTask(cx, "Scanning mods…", async (cx) => {
       await cleanupTmpDir();
       await this.reload();
+      // Handover from an Update All that ended in a Modman self-update: the old
+      // build's task died at the hot reload, so it left its summary in state —
+      // show it once, then clear it so it never reappears.
+      const pending = this.state?.settings?.pendingUpdateSummary;
+      if (pending && typeof pending.text === "string" && pending.text) {
+        this.statusMessage = {
+          level: pending.level === "warning" || pending.level === "error" ? pending.level : "success",
+          text: pending.text,
+        };
+        this.state.settings.pendingUpdateSummary = null;
+        try { await saveState(this.state); } catch { /* best effort */ }
+      }
       await this.ensureSelfShortcut(cx);
       if (shouldAutoCheck(this.state, this.mods, undefined, this.layouts)) {
         this.busyLabel = "Auto-checking updates…";
@@ -370,7 +382,10 @@ export default class Modman extends View {
       } finally {
         this.busy = false;
         this.busyLabel = "";
-        cx.notify();
+        // An Update All that ended in a Modman self-update replaces this build:
+        // the context is dead by the time the task winds down, and the throw
+        // must not escape the finally.
+        try { cx.notify(); } catch { /* build replaced itself */ }
       }
     });
   }
@@ -392,7 +407,9 @@ export default class Modman extends View {
       if (m.shipped) continue;
       installed += 1;
       if (!m.enabled) disabled += 1;
-      if (m.hasUpdate && m.enabled) updates += 1;
+      // Update All targets available updates and missing baselines alike —
+      // the badge counts the same set (parity with the layout side below).
+      if ((m.hasUpdate || m.needsSync) && m.enabled) updates += 1;
       if (m.inActiveLayout) inLayout += 1;
     }
     // Tracked layouts with an available update or a missing baseline are part
@@ -451,10 +468,48 @@ export default class Modman extends View {
       if (failCount > 0) {
         parts.push(`${failCount} failed`);
       }
-      this.statusMessage = {
+      const summary = {
         level: failCount > 0 || res.skippedModified.length > 0 ? "warning" : "success",
         text: parts.join(" · "),
       };
+      // Modman itself updates LAST, as a handover: swapping mods/modman
+      // hot-reloads the mod, and this task's cx dies at its next use — which
+      // would strand whatever ran after it. So the summary goes to state first
+      // (host-level write, survives the reload), the toast fires, and the NEW
+      // build's init picks the summary up and clears it.
+      const selfMod = this.mods.find((m) => m.isSelf && m.enabled && !m.shipped && (m.hasUpdate || m.needsSync));
+      if (selfMod) {
+        this.state.settings.pendingUpdateSummary = {
+          ...summary,
+          text: `${summary.text} · Modman itself is updating — this window reloads with the new version.`,
+        };
+        await saveState(this.state);
+        notify({
+          title: "Modman Update All",
+          body: "Updating Modman itself — the window reloads with the new version.",
+          level: "info",
+        });
+        let selfRes;
+        try {
+          selfRes = await updateMod(selfMod.name, this.state, { force: false });
+        } catch (err) {
+          selfRes = { ok: false, error: String(err?.message ?? err) };
+        }
+        if (selfRes.ok) {
+          return; // the hot reload takes over from here — no more cx use
+        }
+        // No swap happened: take the handover back and report inline instead.
+        this.state.settings.pendingUpdateSummary = null;
+        await saveState(this.state);
+        this.statusMessage = {
+          level: "warning",
+          text: selfRes.needsForce
+            ? `${summary.text} · Modman's own update was skipped (local edits — use Force Update on its card).`
+            : `${summary.text} · Modman's own update failed: ${String(selfRes.error ?? "unknown error")}`,
+        };
+        return;
+      }
+      this.statusMessage = summary;
     });
   }
 

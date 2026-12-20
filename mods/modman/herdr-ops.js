@@ -1447,9 +1447,14 @@ export async function updateMod(name, state, { force = false } = {}) {
 }
 
 export async function updateAllMods(modList, state, onProgress = null) {
+  // Self is deliberately NOT part of this pass: swapping mods/modman hot-reloads
+  // the mod and the running build's task dies at its next cx use, so the caller
+  // runs it LAST with its summary handed to the new build (pendingUpdateSummary
+  // in state). Needs-sync mods (source linked, baseline not established yet)
+  // join too — same semantics as the layout pass, and updateMod only requires a
+  // linked source, establishing the baseline as part of the sync.
   const targets = modList
-    .filter((m) => m.enabled && !m.shipped && !m.isSymlink && m.hasUpdate)
-    .sort((a, b) => Number(a.isSelf) - Number(b.isSelf));
+    .filter((m) => m.enabled && !m.shipped && !m.isSelf && !m.isSymlink && (m.hasUpdate || m.needsSync));
   const updated = [];
   const skippedModified = [];
   const failed = [];

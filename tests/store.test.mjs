@@ -221,3 +221,31 @@ test("saveState refuses to clobber a state.json changed on disk since load", asy
   const after = JSON.parse(await fs.readFile(statePath2, "utf8"));
   assert.deepEqual(Object.keys(after.mods).sort(), ["mine3", "theirs"]);
 });
+
+test("pendingUpdateSummary survives the save/load round trip and sanitizes junk", async () => {
+  const statePath2 = join(appHome(), "data", "modman", "state.json");
+  await fs.mkdir(join(appHome(), "data", "modman"), { recursive: true });
+
+  // The handover slot defaults to null and round-trips a summary.
+  const fresh = await loadState();
+  assert.equal(fresh.settings.pendingUpdateSummary, null);
+  fresh.settings.pendingUpdateSummary = { level: "warning", text: "Updated 2 · synced 1/1" };
+  await saveState(fresh);
+  const reloaded = await loadState();
+  assert.deepEqual(reloaded.settings.pendingUpdateSummary, { level: "warning", text: "Updated 2 · synced 1/1" });
+
+  // Junk in the slot (hand-edited file, older writer) sanitizes to null —
+  // the init pickup must never render a broken status line.
+  await fs.writeFile(statePath2, JSON.stringify({
+    version: 1,
+    mods: {},
+    settings: { pendingUpdateSummary: { level: "hacked", text: 42 } },
+  }));
+  assert.equal((await loadState()).settings.pendingUpdateSummary, null);
+  await fs.writeFile(statePath2, JSON.stringify({
+    version: 1,
+    mods: {},
+    settings: { pendingUpdateSummary: { level: "error", text: "kept", extra: "dropped" } },
+  }));
+  assert.deepEqual((await loadState()).settings.pendingUpdateSummary, { level: "error", text: "kept" });
+});

@@ -225,6 +225,11 @@ export function defaultSettings() {
     // Set once Modman has tried to register its own global shortcut. The cut-off
     // keeps a binding the user removed on purpose from being re-added on open.
     selfKeybindAt: null,
+    // Handover slot for an Update All that ended in a Modman self-update: the
+    // old build's task dies at the hot reload, so it leaves its summary here and
+    // the NEW build's init picks it up (and clears it) instead of the summary
+    // being lost mid-reload. { level, text } or null.
+    pendingUpdateSummary: null,
   };
 }
 
@@ -314,6 +319,16 @@ export async function loadState() {
       autoCheck: rawSettings.autoCheck !== false,
       lastAutoCheckAt: typeof rawSettings.lastAutoCheckAt === "number" ? rawSettings.lastAutoCheckAt : null,
       selfKeybindAt: typeof rawSettings.selfKeybindAt === "number" ? rawSettings.selfKeybindAt : null,
+      pendingUpdateSummary:
+        rawSettings.pendingUpdateSummary && typeof rawSettings.pendingUpdateSummary === "object" &&
+        typeof rawSettings.pendingUpdateSummary.text === "string" && rawSettings.pendingUpdateSummary.text
+          ? {
+              level: rawSettings.pendingUpdateSummary.level === "warning" || rawSettings.pendingUpdateSummary.level === "error"
+                ? rawSettings.pendingUpdateSummary.level
+                : "success",
+              text: rawSettings.pendingUpdateSummary.text,
+            }
+          : null,
     },
   };
   try { Object.defineProperty(state, RAW_KEY, { value: text, enumerable: false, writable: true, configurable: true }); } catch { }
