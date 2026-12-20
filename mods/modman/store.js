@@ -269,6 +269,12 @@ export async function writeFileAtomic(filePath, content) {
   }
 }
 
+// Raw-snapshot key loadState attaches to the state object (non-enumerable, so it
+// never reaches JSON payloads or spreads). saveState commits with it as the CAS
+// expected value: a state.json changed on disk since the load rejects instead of
+// being silently clobbered by this copy's older in-memory state.
+const RAW_KEY = "__modmanRaw";
+
 export async function loadState() {
   const path = statePath();
   if (!(await fs.exists(path).catch(() => false))) return defaultState();
@@ -297,7 +303,7 @@ export async function loadState() {
     return defaultState();
   }
   const rawSettings = parsed?.settings && typeof parsed.settings === "object" ? parsed.settings : {};
-  return {
+  const state = {
     version: 1,
     mods: parsed?.mods && typeof parsed.mods === "object" ? parsed.mods : {},
     layouts: parsed?.layouts && typeof parsed.layouts === "object" ? parsed.layouts : {},
@@ -310,6 +316,8 @@ export async function loadState() {
       selfKeybindAt: typeof rawSettings.selfKeybindAt === "number" ? rawSettings.selfKeybindAt : null,
     },
   };
+  try { Object.defineProperty(state, RAW_KEY, { value: text, enumerable: false, writable: true, configurable: true }); } catch { }
+  return state;
 }
 
 export async function saveState(state) {
@@ -325,7 +333,18 @@ export async function saveState(state) {
       ...(state?.settings ?? {}),
     },
   };
-  await writeFileAtomic(statePath(), `${JSON.stringify(payload, null, 2)}\n`);
+  const text = `${JSON.stringify(payload, null, 2)}\n`;
+  // CAS against the raw snapshot this state was loaded with (null: the file must
+  // still be absent). A conflict means another writer committed in between — fail
+  // loudly instead of dropping their tracking changes.
+  const expected = state?.[RAW_KEY] ?? null;
+  try {
+    await writeTextFile(statePath(), text, expected);
+  } catch (err) {
+    throw new Error(`state.json changed on disk since Modman loaded it (${String(err?.message ?? err)}). This save was skipped to avoid clobbering the other change — reload and retry.`);
+  }
+  // Remember the new snapshot (non-enumerable) so the next save CASes against it.
+  try { Object.defineProperty(state, RAW_KEY, { value: text, enumerable: false, writable: true, configurable: true }); } catch { }
 }
 
 export async function cleanupTmpDir() {

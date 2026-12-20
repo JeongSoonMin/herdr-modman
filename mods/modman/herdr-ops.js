@@ -21,6 +21,7 @@ import {
   saveState,
   tmpRoot,
   updateJsonFileCas,
+  writeFileAtomic,
   writeJsonFile,
 } from "./store.js";
 export { cleanupTmpDir, openFolderInOS };
@@ -128,18 +129,27 @@ export function parseModmanMarker(obj) {
   }
 }
 
-export async function getAgentSyncStatus() {
+// fs.readFile, not herdr's readTextFile: that caps at 1 MiB and returns null on any
+// failure, which would make an oversized AGENTS.local.md look absent — and the upsert
+// below would then replace the whole file with just the managed block, destroying the
+// person's notes. A real read failure throws instead of being mistaken for absence.
+async function readAgentSyncFile() {
   const path = joinPath(appHome(), "AGENTS.local.md");
-  const text = await readTextFile(path).catch(() => null);
+  const exists = await fs.exists(path).catch(() => false);
+  if (!exists) return { path, text: null };
+  return { path, text: await fs.readFile(path, "utf8") };
+}
+
+export async function getAgentSyncStatus() {
+  const { text } = await readAgentSyncFile();
   return hasAgentSyncBlock(text);
 }
 
 export async function setAgentSync(enabled) {
-  const path = joinPath(appHome(), "AGENTS.local.md");
-  const current = await readTextFile(path).catch(() => null);
+  const { path, text: current } = await readAgentSyncFile();
   if (enabled) {
     const next = upsertAgentSyncBlock(current);
-    await fs.writeFile(path, next);
+    await writeFileAtomic(path, next);
     return true;
   }
   const next = removeAgentSyncBlock(current);
@@ -148,7 +158,7 @@ export async function setAgentSync(enabled) {
       await fs.unlink(path);
     }
   } else {
-    await fs.writeFile(path, next);
+    await writeFileAtomic(path, next);
   }
   return false;
 }
@@ -1387,14 +1397,23 @@ export async function updateMod(name, state, { force = false } = {}) {
     if (!health.ok) {
       // Roll back to the snapshot taken just above — silently, because the
       // tracking meta was not saved yet and still describes the pre-update
-      // version that these restored files match.
+      // version that these restored files match. Stage the snapshot outside
+      // mods/ and swap it in atomically, like every other dir replacement: a
+      // remove-then-copy window would leave the mod missing or half-restored
+      // if the copy failed.
       let rolledBack = false;
       try {
         const newest = (await listModBackups(name)).find((b) => b.kind === "snapshot");
         if (newest) {
-          await removeDirRecursive(modDir);
-          await copyDirRecursive(joinPath(backupsRoot(), name, newest.dirName), modDir, { skipIgnored: true });
-          rolledBack = true;
+          const rollbackStage = joinPath(tmpRoot(), `rollback-${Date.now()}`);
+          try {
+            await copyDirRecursive(joinPath(backupsRoot(), name, newest.dirName), rollbackStage, { skipIgnored: true });
+            await atomicSwapDir(rollbackStage, modDir);
+            rolledBack = true;
+          } catch (stageErr) {
+            await removeDirRecursive(rollbackStage).catch(() => { });
+            throw stageErr;
+          }
         }
       } catch {
         // Keep the broken state and report it — a second failure here must
@@ -1675,6 +1694,13 @@ export async function createModBackup(name, { sha = null, legacyTs = null } = {}
 
   const destDir = joinPath(root, dirName);
   await copyDirRecursive(srcDir, destDir, { skipIgnored: true });
+  // The tracking sidecar is excluded from hashes (IGNORED_NAMES) but must survive in
+  // the backup: with a corrupt or quarantined state.json, a restore that brings
+  // .modman.json back is what lets Modman re-adopt the mod automatically.
+  try {
+    const sidecar = await fs.readFile(joinPath(srcDir, ".modman.json"));
+    await fs.writeFile(joinPath(destDir, ".modman.json"), sidecar);
+  } catch { }
   // Sidecar so restores recover the full SHA (the dir name keeps only 7 chars).
   await writeJsonFile(joinPath(destDir, ".modman-snapshot.json"), { ts, sha: fullSha, label }).catch(() => {});
   await pruneModBackups(name).catch(() => {});
@@ -1923,6 +1949,7 @@ export async function disableMod(name, state) {
         layout: lay.name,
         filePath: lay.filePath,
         updatedLayout: detached.updatedLayout,
+        originalLayout: lay.data, // kept for the compensation path below
         removals: detached.removals,
       });
       for (const r of detached.removals) {
@@ -1931,30 +1958,48 @@ export async function disableMod(name, state) {
     }
   }
 
-  const disDir = joinPath(disabledRoot(), name);
-  let symlinkTarget = null;
-  if (linked) {
-    symlinkTarget = await readSymlinkTarget(modDir);
-    await removeDirRecursive(modDir);
-    await fs.mkdir(disDir, { recursive: true });
-  } else {
-    await fs.mkdir(disabledRoot(), { recursive: true });
-    await removeDirRecursive(disDir);
-    await copyDirRecursive(modDir, disDir, { skipIgnored: true });
-    await removeDirRecursive(modDir);
-  }
-
-  for (const edit of layoutEdits) {
-    await writeJsonFile(edit.filePath, edit.updatedLayout);
-  }
-  // CAS: the directory surgery above gives a concurrent keys.json edit room to land;
-  // extract against a fresh read and reject stale commits instead of clobbering.
+  // Ordered so every step is recoverable and the irreversible directory surgery runs
+  // last: keys stash → layout writes → state record → surgery. A failure anywhere is
+  // compensated (best effort) and throws with the mod still enabled, instead of
+  // leaving a moved mod, detached layouts and keys with no state record to restore
+  // from (enableMod would have nothing to work with).
   const keysPath = joinPath(appHome(), "keys.json");
-  const keyResult = await updateJsonFileCas(keysPath, {}, (cur) => {
+  let keysRawBefore = null;
+  const keyResult = await updateJsonFileCas(keysPath, {}, (cur, raw) => {
+    keysRawBefore = raw;
     const ex = extractModKeys(cur, name, allBlockIds);
     return { data: ex.updatedKeys, changed: ex.changed, stashedKeys: ex.stashedKeys };
   });
 
+  const writeLayoutEdits = async () => {
+    for (const edit of layoutEdits) await writeJsonFile(edit.filePath, edit.updatedLayout);
+  };
+  // Undo everything this function may have changed so the mod stays enabled:
+  // layouts reattached, keys unstashed, no state record left behind.
+  const compensate = async () => {
+    for (const edit of layoutEdits) await writeJsonFile(edit.filePath, edit.originalLayout).catch(() => { });
+    if (keyResult.changed !== false) {
+      try {
+        if (keysRawBefore === null) await fs.unlink(keysPath);
+        else await fs.writeFile(keysPath, keysRawBefore);
+      } catch { }
+    }
+    delete state.disabled[name];
+    await saveState(state).catch(() => { });
+  };
+
+  try {
+    await writeLayoutEdits();
+  } catch (err) {
+    await compensate();
+    throw new Error(`Could not detach "${name}" from the layouts (${String(err?.message ?? err)}). Nothing was disabled.`);
+  }
+
+  // Record the disablement before the surgery: if the move then fails, enableMod can
+  // still restore layouts/keys from this record, and the surgery's own compensation
+  // (below) puts the mod back.
+  const disDir = joinPath(disabledRoot(), name);
+  let symlinkTarget = null;
   state.disabled[name] = {
     disabledAt: Date.now(),
     layoutRemovals: layoutEdits.map((e) => ({ layout: e.layout, removals: e.removals })),
@@ -1963,6 +2008,35 @@ export async function disableMod(name, state) {
     symlinkTarget,
   };
   await saveState(state);
+
+  try {
+    if (linked) {
+      symlinkTarget = await readSymlinkTarget(modDir);
+      state.disabled[name].symlinkTarget = symlinkTarget;
+      await saveState(state);
+      await removeDirRecursive(modDir); // removes the symlink; content stays at the target
+      await fs.mkdir(disDir, { recursive: true });
+    } else {
+      await fs.mkdir(disabledRoot(), { recursive: true });
+      await removeDirRecursive(disDir);
+      await copyDirRecursive(modDir, disDir, { skipIgnored: true });
+      await removeDirRecursive(modDir);
+    }
+  } catch (err) {
+    // Surgery failed (a Windows lock, most likely). Try to put the live mod back from
+    // the disabled copy — the copy completed before the removal in the normal path —
+    // then undo the layouts, keys and state record.
+    try {
+      if (!linked && (await fs.exists(disDir).catch(() => false))) {
+        await copyDirRecursive(disDir, modDir, { skipIgnored: true });
+        await removeDirRecursive(disDir).catch(() => { });
+      } else if (linked && symlinkTarget) {
+        await exec("ln", ["-s", symlinkTarget, modDir]).catch(() => { });
+      }
+    } catch { }
+    await compensate();
+    throw new Error(`Could not move "${name}" out of mods/ (${String(err?.message ?? err)}). It was left enabled.`);
+  }
 
   notify({
     title: `Disabled ${name}`,
@@ -2313,11 +2387,12 @@ export async function deleteMod(name, state, { cleanRefs = true, removeData = tr
     }
 
     const keysPath = joinPath(appHome(), "keys.json");
-    const keysData = await readJsonFile(keysPath, {});
-    const extracted = extractModKeys(keysData, name, allBlockIds);
-    if (extracted.changed) {
-      await writeJsonFile(keysPath, extracted.updatedKeys);
-    }
+    // CAS like every other keys.json path: a concurrent edit must not be silently
+    // clobbered by this delete's extraction.
+    await updateJsonFileCas(keysPath, {}, (cur) => {
+      const ex = extractModKeys(cur, name, allBlockIds);
+      return { data: ex.updatedKeys, changed: ex.changed };
+    });
   }
 
   await removeDirRecursive(joinPath(appHome(), "mods", name)).catch(() => {});
@@ -2758,7 +2833,7 @@ export async function restoreLayoutBackup(layoutName, fileName, state) {
     }
   }
 
-  await fs.writeFile(layout.filePath, text.endsWith("\n") ? text : `${text}\n`);
+  await writeFileAtomic(layout.filePath, text.endsWith("\n") ? text : `${text}\n`);
 
   // Tracking state: the restored version may not match any known commit, so
   // clear installedSha (→ needsSync) and record where it came from.
@@ -2921,7 +2996,7 @@ export async function syncLayoutSource(name, state) {
     }
     await pruneLayoutBackups(name).catch(() => {});
   }
-  await fs.writeFile(filePath, content.endsWith("\n") ? content : `${content}\n`);
+  await writeFileAtomic(filePath, content.endsWith("\n") ? content : `${content}\n`);
 
   // Baseline for future update checks: the clone's HEAD sha when the download
   // came through git, otherwise the API's path-scoped latest (null when the
@@ -3086,7 +3161,9 @@ export async function installLayoutFromSource(rawInput, state, { chosenSubpath =
       );
     }
 
-    const content = await readTextFile(chosen.absPath);
+    // fs.readFile, not readTextFile: that caps at 1 MiB and returns null, which an
+    // oversized layout file would turn into a misleading "not valid JSON" error.
+    const content = await fs.readFile(chosen.absPath, "utf8");
     let parsed = null;
     try {
       parsed = JSON.parse(content);
@@ -3098,7 +3175,7 @@ export async function installLayoutFromSource(rawInput, state, { chosenSubpath =
     }
 
     await fs.mkdir(joinPath(appHome(), "layouts"), { recursive: true });
-    await fs.writeFile(destPath, content.endsWith("\n") ? content : `${content}\n`);
+    await writeFileAtomic(destPath, content.endsWith("\n") ? content : `${content}\n`);
 
     // Record the git source right away — same shape scanAllMods adopts from sidecars.
     const branch = inspection.branch || source.branch;

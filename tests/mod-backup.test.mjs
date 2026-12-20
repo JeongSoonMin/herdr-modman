@@ -126,7 +126,8 @@ test("restoreModBackup replaces live files and records the snapshot's SHA", asyn
   await fs.rm(modDir("bk-restore"), { recursive: true, force: true });
   await writeModFiles("bk-restore", { "main.js": "// new\n", "extra.txt": "x" });
 
-  const state = { mods: { "bk-restore": { installedSha: SHA_B } } };
+  const state = await store.loadState();
+  state.mods["bk-restore"] = { installedSha: SHA_B };
   await ops.restoreModBackup("bk-restore", entry, state);
 
   assert.equal(await readModFile("bk-restore", "main.js"), "// old\n"); // full replacement…
@@ -152,7 +153,8 @@ test("restoreModBackup migrates and restores flat legacy content", async () => {
   assert.equal(list.length, 1);
   assert.equal(list[0].kind, "legacy");
 
-  const state = { mods: { "bk-legacy": { backupSha: SHA_B } } };
+  const state = await store.loadState();
+  state.mods["bk-legacy"] = { backupSha: SHA_B };
   await ops.restoreModBackup("bk-legacy", list[0], state);
 
   assert.equal(await readModFile("bk-legacy", "main.js"), "// flat\n");
@@ -196,7 +198,7 @@ test("rollbackMod throws without backups and restores the newest entry otherwise
   await ops.createModBackup("bk-rb", { sha: SHA_A });
   await writeModFiles("bk-rb", { "main.js": "// v2\n" });
 
-  const state = { mods: {} };
+  const state = await store.loadState();
   await ops.rollbackMod("bk-rb", state); // picks the only (newest) entry
   assert.equal(await readModFile("bk-rb", "main.js"), "// v1\n");
   assert.equal(state.mods["bk-rb"].installedSha, SHA_A);
@@ -215,7 +217,7 @@ test("restoreModBackup copies flat legacy content when no mv is available", asyn
   try {
     const list = await ops.listModBackups("bk-flat-nowhere");
     assert.equal(list[0].kind, "legacy");
-    await ops.restoreModBackup("bk-flat-nowhere", list[0], { mods: {} });
+    await ops.restoreModBackup("bk-flat-nowhere", list[0], await store.loadState());
     assert.equal(await readModFile("bk-flat-nowhere", "main.js"), "// flat\n");
   } finally {
     stub.failCommands.delete("mv");
@@ -239,8 +241,9 @@ test("restoreModBackup aborts without touching live files when no swap shell exi
   stub.failCommands.add("powershell"); // ...nor its Windows branch
   try {
     const list = await ops.listModBackups("bk-noshell");
+    const state = await store.loadState();
     await assert.rejects(
-      () => ops.restoreModBackup("bk-noshell", list[0], { mods: {} }),
+      () => ops.restoreModBackup("bk-noshell", list[0], state),
       /command not found/,
     );
     assert.equal(await readModFile("bk-noshell", "main.js"), "// live\n"); // untouched

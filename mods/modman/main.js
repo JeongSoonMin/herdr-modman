@@ -16,7 +16,7 @@ import {
   readKeysError,
   readKeysFile,
   restoreKeysRaw,
-  writeKeysFile,
+  writeKeysFileCas,
 } from "./keys.js";
 import { discoverCommunityMods } from "./sources.js";
 import {
@@ -1047,16 +1047,32 @@ export default class Modman extends View {
   // ---- Keybindings (keys.json) -------------------------------------------
 
   /**
-   * Read keys.json fresh, apply a pure mutation, write it back atomically and
-   * verify Herdr accepted it. Herdr re-reads the file live and writes keys.error
-   * when it rejects one; on rejection the previous content is restored exactly.
-   * `mutate` may throw a user-facing Error (conflict / missing binding).
+   * Read keys.json fresh, apply a pure mutation, commit it with CAS protection
+   * (the write is rejected if the file changed since the read) and verify Herdr
+   * accepted it. A concurrent edit makes the cycle retry against fresh content
+   * instead of being silently clobbered. Herdr re-reads the file live and writes
+   * keys.error when it rejects one; on rejection the previous content is restored
+   * exactly. `mutate` may throw a user-facing Error (conflict / missing binding).
    */
   async mutateKeysFile(cx, mutate) {
-    const fresh = await readKeysFile(); // throws on a corrupt file — never overwrite blindly
     const errorBefore = await readKeysError();
-    const outcome = mutate(fresh.data);
-    await writeKeysFile(outcome.data);
+    let fresh = null;
+    let outcome = null;
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      fresh = await readKeysFile(); // throws on a corrupt file — never overwrite blindly
+      outcome = mutate(fresh.data);
+      try {
+        await writeKeysFileCas(outcome.data, fresh.raw);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err; // stale snapshot — retry the cycle against fresh content
+      }
+    }
+    if (lastErr) {
+      throw new Error(`keys.json kept changing on disk while saving — the change was not applied (${String(lastErr?.message ?? lastErr)}).`);
+    }
     await cx.sleep(600); // let Herdr's live watcher re-read keys.json
     const errorAfter = await readKeysError();
     if (errorAfter !== null && errorAfter !== errorBefore) {

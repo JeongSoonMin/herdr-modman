@@ -225,7 +225,10 @@ export async function resolveSourceInput(raw) {
     const html = await res.text();
     const matches = html.match(/https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/tree\/[A-Za-z0-9_.-]+(?:\/[^\s"'<>)]*)?)?/gi) ?? [];
     const filtered = matches.filter((u) => !/^https:\/\/github\.com\/herdrdev\/herdr(?:\/|$)/i.test(u));
-    const candidateUrl = filtered[0] ?? matches[0];
+    // Only a non-Herdr-app link may become the source: if every link on the page is the
+    // Herdr app repo itself, fall through to the direct owner/repo mapping instead of
+    // tracking the app as the mod's source.
+    const candidateUrl = filtered[0] ?? null;
     if (candidateUrl) {
       const resolved = parseSourceInput(candidateUrl.replace(/[.,;]+$/, ""));
       return {
@@ -243,6 +246,13 @@ export async function detectGitSource(modDir) {
   try {
     const inside = await exec("git", ["rev-parse", "--is-inside-work-tree"], { cwd: modDir });
     if (inside.code !== 0 || inside.stdout.trim() !== "true") return null;
+
+    // The folder may merely sit inside a larger repository (~/.config tracked by a
+    // dotfiles repo, say) without being part of it — ignored or untracked content.
+    // Then the repo's origin/HEAD says nothing about this mod and adopting would track
+    // it under an unrelated repository, so require git to actually track files here.
+    const tracked = await exec("git", ["ls-files", "--", "."], { cwd: modDir }).catch(() => null);
+    if (!tracked || tracked.code !== 0 || !tracked.stdout.trim()) return null;
 
     const [remoteRes, shaRes, branchRes, prefixRes] = await Promise.all([
       exec("git", ["remote", "get-url", "origin"], { cwd: modDir }).catch(() => null),
@@ -464,7 +474,11 @@ export async function checkRemoteUpdate(source, installedSha) {
     if (remoteSha) viaApi = true;
   }
 
-  if (!remoteSha) {
+  if (!remoteSha && !source.subpath) {
+    // ls-remote cannot be scoped to a monorepo subpath — it would return the whole
+    // repository HEAD, which is almost never the subpath-scoped installedSha and would
+    // fabricate a false "update available". Subpath sources rely on the API (retried
+    // below) and report the failure instead of guessing.
     const ref = source.branch ? `refs/heads/${source.branch}` : "HEAD";
     try {
       const r = await exec("git", ["ls-remote", source.repoUrl, ref], { timeout: 15000 });
@@ -487,7 +501,7 @@ export async function checkRemoteUpdate(source, installedSha) {
   }
 
   if (!remoteSha) {
-    throw new Error(gitErr || `Failed to check remote updates for ${source.repoUrl}`);
+    throw new Error(gitErr || `Failed to check remote updates for ${source.repoUrl}${source.subpath ? " (subpath sources need the GitHub API — it is unreachable or rate-limited)" : ""}`);
   }
 
   const hasUpdate = Boolean(remoteSha && installedSha && remoteSha !== installedSha.toLowerCase());
@@ -528,6 +542,12 @@ async function downloadRepoViaGitHubApi(source, cloneDir) {
     throw new Error(`GitHub API tree lookup failed (${treeRes.status})`);
   }
   const treeData = await treeRes.json();
+  // A truncated tree means GitHub returned only part of it (huge repositories): installing
+  // that would silently drop files, and a health check looking at the present ones could
+  // still pass. Fail loudly instead.
+  if (treeData?.truncated === true) {
+    throw new Error("GitHub API tree response was truncated — the repository is too large to download through the API; install from a git clone instead.");
+  }
   const tree = Array.isArray(treeData?.tree) ? treeData.tree : [];
 
   const normSubpath = source.subpath ? normalizePath(source.subpath) : null;

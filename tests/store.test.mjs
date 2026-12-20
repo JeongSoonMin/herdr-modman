@@ -182,19 +182,42 @@ test("atomicSwapDir escapes single quotes in Windows paths", async () => {
   }
 });
 test("removals survive a save/load round trip and default to {}", async () => {
-  const state = {
-    mods: {},
-    layouts: {},
-    disabled: {},
-    removals: { "jesomi-diary": { "files-editor": { id: "files", parentId: "panel-body" } } },
-    settings: { autoCheck: true, lastAutoCheckAt: null },
-  };
+  const statePath2 = join(appHome(), "data", "modman", "state.json");
+  const removals = { "jesomi-diary": { "files-editor": { id: "files", parentId: "panel-body" } } };
+  await fs.mkdir(join(appHome(), "data", "modman"), { recursive: true });
+  await fs.writeFile(statePath2, JSON.stringify({ version: 1, mods: {}, layouts: {}, disabled: {}, removals, settings: {} }));
+
+  // The real flow: load (which captures the CAS snapshot), mutate, save.
+  const state = await loadState();
+  assert.deepEqual(state.removals, removals);
+  state.settings.autoCheck = false;
   await saveState(state);
   const loaded = await loadState();
-  assert.deepEqual(loaded.removals, state.removals);
+  assert.deepEqual(loaded.removals, removals);
+  assert.equal(loaded.settings.autoCheck, false);
 
   // Older state files carry no removals map; loading must not crash or invent one.
-  await fs.writeFile(join(appHome(), "data", "modman", "state.json"), JSON.stringify({ version: 1, mods: {} }));
+  await fs.writeFile(statePath2, JSON.stringify({ version: 1, mods: {} }));
   const legacy = await loadState();
   assert.deepEqual(legacy.removals, {});
+});
+
+test("saveState refuses to clobber a state.json changed on disk since load", async () => {
+  const statePath2 = join(appHome(), "data", "modman", "state.json");
+  await fs.mkdir(join(appHome(), "data", "modman"), { recursive: true });
+  await fs.writeFile(statePath2, JSON.stringify({ version: 1, mods: { mine: {} }, settings: {} }));
+  const state = await loadState();
+  // Another writer commits while this copy holds its snapshot.
+  await fs.writeFile(statePath2, JSON.stringify({ version: 1, mods: { theirs: {} }, settings: {} }));
+  state.mods.mine2 = {};
+  await assert.rejects(() => saveState(state), /changed on disk/i);
+  // The other writer's content survived; the rejected save changed nothing.
+  const raw = JSON.parse(await fs.readFile(statePath2, "utf8"));
+  assert.deepEqual(Object.keys(raw.mods), ["theirs"]);
+  // The CAS snapshot is untouched by the failed save, so a reload-then-save works.
+  const fresh = await loadState();
+  fresh.mods.mine3 = {};
+  await saveState(fresh);
+  const after = JSON.parse(await fs.readFile(statePath2, "utf8"));
+  assert.deepEqual(Object.keys(after.mods).sort(), ["mine3", "theirs"]);
 });

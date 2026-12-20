@@ -1,5 +1,5 @@
 import * as fs from "fs/promises";
-import { appHome, readTextFile } from "herdr";
+import { appHome, readTextFile, writeTextFile } from "herdr";
 import { joinPath, writeFileAtomic, writeJsonFile } from "./store.js";
 
 // Keybinding management for ~/.config/herdr-app/keys.json. The pure helpers
@@ -284,6 +284,15 @@ export async function readKeysFile() {
 
 export async function writeKeysFile(data) {
   await writeJsonFile(keysPath(), data);
+}
+
+/**
+ * CAS commit: write only while the file still matches `expected` (the raw text
+ * readKeysFile returned). herdr's writeTextFile rejects a stale snapshot instead
+ * of clobbering a concurrent edit; serialization matches writeKeysFile exactly.
+ */
+export async function writeKeysFileCas(data, expectedRaw) {
+  await writeTextFile(keysPath(), `${JSON.stringify(data, null, 2)}\n`, expectedRaw ?? null);
 }
 
 /** Put back the exact previous file content (raw === null removes it). */
