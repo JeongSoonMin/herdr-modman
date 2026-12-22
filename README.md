@@ -4,7 +4,9 @@ Native plugin (mod) manager overlay for [Herdr](https://herdr.dev) (`modman`).
 
 Manage all installed Herdr mods and layouts from a single `840×600` overlay without editing layout files—list installed mods, check for upstream updates, update individual mods or all outdated mods at once, enable/disable mods safely, delete mods, install and sync layouts from git sources, and discover community mods and layouts.
 
-![Modman](preview.png)
+![Modman intro card](preview.png)
+
+*The image above is the intro card — headline, feature pills and a live screenshot — and the preview the Herdr gallery shows.*
 
 ## Features
 
