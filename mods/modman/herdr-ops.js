@@ -2198,6 +2198,26 @@ async function readPaletteBlockId(modDir) {
   return null;
 }
 
+// Some layouts style sidebar blocks per-block (e.g. diary: each of spaces /
+// agents carries background + border + radius, with the container itself
+// bare). A freshly inserted block from another layout then renders box-less.
+// Copy that card chrome from a sibling block when the new block has none of
+// its own; layouts whose box lives on the container (cozy / starry) have
+// chrome-less siblings, so nothing is copied there.
+function inheritSiblingChrome(parent, node) {
+  if (!Array.isArray(parent?.children) || !node || typeof node !== "object") return node;
+  if (node.background !== undefined || node.border !== undefined || node.radius !== undefined) return node;
+  const donor = parent.children.find(
+    (c) => c && typeof c === "object" && c.type === "block"
+      && typeof c.background === "string" && (c.border || c.radius !== undefined),
+  );
+  if (!donor) return node;
+  for (const key of ["background", "border", "radius"]) {
+    if (donor[key] !== undefined) node[key] = cloneJson(donor[key]);
+  }
+  return node;
+}
+
 /**
  * @param {object} layoutObj Layout JSON to clone and modify.
  * @param {string} modName Mod whose block should be attached.
@@ -2255,7 +2275,7 @@ export function attachModToLayout(layoutObj, modName, options = {}) {
           node.id = uniqueBlockIdFrom(clone, preferred ?? fallback);
         }
       }
-      parent.children.push(node);
+      parent.children.push(inheritSiblingChrome(parent, node));
       return { changed: true, updatedLayout: clone, blockId: node.id, parentId: candidateId, placement: "template" };
     }
   }
@@ -2278,7 +2298,8 @@ export function attachModToLayout(layoutObj, modName, options = {}) {
     const blockId = preferred && !taken.has(preferred)
       ? preferred
       : hint && !taken.has(hint) ? hint : uniqueBlockIdFrom(clone, modName);
-    parent.children.push({ type: "block", content: { mod: modName }, id: blockId });
+    const node = { type: "block", content: { mod: modName }, id: blockId };
+    parent.children.push(inheritSiblingChrome(parent, node));
     return { changed: true, updatedLayout: clone, blockId, parentId: containerId, placement: "container" };
   }
 

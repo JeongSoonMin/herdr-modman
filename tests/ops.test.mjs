@@ -174,3 +174,62 @@ test("attachModToLayout still refuses a sidebar mod when the layout has no sideb
   assert.equal(res.changed, false);
   assert.equal(res.reason, "container-missing");
 });
+
+// Diary styles sidebar blocks per-block (spaces / agents carry background,
+// border, radius); a template block from cozy carries none and would render
+// box-less. The inserted block must inherit the sibling card chrome.
+function diaryLayout() {
+  const card = (id, mod) => ({
+    id, type: "block", content: { mod }, size: { weight: 1 }, min: 90,
+    background: "surface_88", border: { width: 1, color: "border" }, radius: 10,
+  });
+  return {
+    type: "root",
+    children: [
+      { id: "sidebar-lists", type: "column", padding: [4, 8], gap: 8, children: [card("spaces", "jesomi-tree"), card("agents", "sheet-side")] },
+    ],
+  };
+}
+
+test("attachModToLayout inherits per-block card chrome from diary siblings", () => {
+  const res = attachModToLayout(diaryLayout(), "llmon", { templates: [cozySidebarTemplate] });
+  assert.equal(res.changed, true);
+  assert.equal(res.parentId, "sidebar-lists");
+  const pushed = res.updatedLayout.children[0].children.at(-1);
+  assert.equal(pushed.background, "surface_88");
+  assert.deepEqual(pushed.border, { width: 1, color: "border" });
+  assert.equal(pushed.radius, 10);
+  assert.deepEqual(pushed.size, { px: 120 }); // template sizing still wins
+});
+
+test("attachModToLayout inherits card chrome on the no-template container path too", () => {
+  const res = attachModToLayout(diaryLayout(), "macmon", { templates: [] });
+  const pushed = res.updatedLayout.children[0].children.at(-1);
+  assert.equal(pushed.background, "surface_88");
+  assert.equal(pushed.radius, 10);
+});
+
+test("attachModToLayout keeps a template's own chrome instead of inheriting", () => {
+  const tpl = {
+    ...cozySidebarTemplate,
+    node: { ...cozySidebarTemplate.node, background: "panel_88", radius: 14 },
+  };
+  const res = attachModToLayout(diaryLayout(), "llmon", { templates: [tpl] });
+  const pushed = res.updatedLayout.children[0].children.at(-1);
+  assert.equal(pushed.background, "panel_88");
+  assert.equal(pushed.radius, 14);
+});
+
+test("attachModToLayout adds no chrome when siblings have none (cozy / starry)", () => {
+  const layout = {
+    type: "root",
+    children: [
+      { id: "sidebar-lists", type: "column", children: [{ id: "spaces", type: "block", content: { mod: "jesomi-tree" } }] },
+    ],
+  };
+  const res = attachModToLayout(layout, "llmon", { templates: [cozySidebarTemplate] });
+  const pushed = res.updatedLayout.children[0].children.at(-1);
+  assert.equal(pushed.background, undefined);
+  assert.equal(pushed.border, undefined);
+  assert.equal(pushed.radius, undefined);
+});
