@@ -2231,23 +2231,33 @@ export function attachModToLayout(layoutObj, modName, options = {}) {
   const orderedTemplates = preferred
     ? [...usableTemplates].sort((a, b) => Number(b.node?.id === preferred) - Number(a.node?.id === preferred))
     : usableTemplates;
+  // Sidebar containers differ between layouts: cozy/diary nest sidebar blocks
+  // under "sidebar-lists", while starry nests them under "sidebar-panel" (inside
+  // a padded glass panel). Treat them as interchangeable when a template's own
+  // parent is absent, so a mod hosted in one layout can be added to the other.
+  const SIDEBAR_CONTAINER_IDS = ["sidebar-lists", "sidebar-panel"];
   for (const tpl of orderedTemplates) {
-    const parent = findNodeById(clone, tpl.parentId);
-    if (!parent || !Array.isArray(parent.children)) continue;
-    const node = cloneJson(tpl.node);
-    node.type = "block";
-    node.content = { ...(node.content ?? {}), mod: modName };
-    const taken = collectAllBlockIds(clone);
-    if (preferred && !taken.has(preferred)) {
-      node.id = preferred;
-    } else {
-      const fallback = typeof node.id === "string" && node.id ? node.id : modName;
-      if (typeof node.id !== "string" || !node.id || taken.has(node.id)) {
-        node.id = uniqueBlockIdFrom(clone, preferred ?? fallback);
+    const candidateIds = SIDEBAR_CONTAINER_IDS.includes(tpl.parentId)
+      ? [tpl.parentId, ...SIDEBAR_CONTAINER_IDS.filter((id) => id !== tpl.parentId)]
+      : [tpl.parentId];
+    for (const candidateId of candidateIds) {
+      const parent = findNodeById(clone, candidateId);
+      if (!parent || !Array.isArray(parent.children)) continue;
+      const node = cloneJson(tpl.node);
+      node.type = "block";
+      node.content = { ...(node.content ?? {}), mod: modName };
+      const taken = collectAllBlockIds(clone);
+      if (preferred && !taken.has(preferred)) {
+        node.id = preferred;
+      } else {
+        const fallback = typeof node.id === "string" && node.id ? node.id : modName;
+        if (typeof node.id !== "string" || !node.id || taken.has(node.id)) {
+          node.id = uniqueBlockIdFrom(clone, preferred ?? fallback);
+        }
       }
+      parent.children.push(node);
+      return { changed: true, updatedLayout: clone, blockId: node.id, parentId: candidateId, placement: "template" };
     }
-    parent.children.push(node);
-    return { changed: true, updatedLayout: clone, blockId: node.id, parentId: tpl.parentId, placement: "template" };
   }
 
   // The mod is hosted by other layouts but none of those containers exist in the
@@ -2261,7 +2271,7 @@ export function attachModToLayout(layoutObj, modName, options = {}) {
 
   // 2) No template anywhere: drop into a known container of the active layout.
   const hint = typeof options.paletteId === "string" && options.paletteId ? options.paletteId : null;
-  for (const containerId of ["sidebar-lists", "panel-body"]) {
+  for (const containerId of ["sidebar-lists", "sidebar-panel", "panel-body"]) {
     const parent = findNodeById(clone, containerId);
     if (!parent || !Array.isArray(parent.children)) continue;
     const taken = collectAllBlockIds(clone);

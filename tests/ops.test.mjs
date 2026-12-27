@@ -106,3 +106,71 @@ test("attachModToLayout still prefers the palette id over the mod name without a
   assert.equal(res.changed, true);
   assert.equal(res.blockId, "files");
 });
+
+// Starry nests sidebar blocks under "sidebar-panel" instead of "sidebar-lists"
+// (cozy/diary). A template from a cozy-hosted mod must still land in the
+// starry sidebar, preserving the template's sizing.
+function starryLayout() {
+  return {
+    type: "root",
+    children: [
+      {
+        id: "sidebar-panel",
+        type: "column",
+        children: [
+          { id: "spaces", type: "block", content: { mod: "jesomi-tree" } },
+          { id: "agents", type: "block", content: { mod: "sheet-side", props: { part: "agents" } } },
+        ],
+      },
+      {
+        id: "panel-body",
+        type: "stack",
+        children: [{ id: "files", type: "block", content: { mod: "files-editor", props: { bare: true } } }],
+      },
+    ],
+  };
+}
+
+const cozySidebarTemplate = {
+  layout: "jesomi-cozy",
+  parentId: "sidebar-lists",
+  node: { id: "llmon", type: "block", content: { mod: "llmon" }, size: { px: 120 }, min: 68, max: 360 },
+};
+
+test("attachModToLayout maps a sidebar-lists template into a starry sidebar-panel", () => {
+  const res = attachModToLayout(starryLayout(), "llmon", { templates: [cozySidebarTemplate] });
+  assert.equal(res.changed, true);
+  assert.equal(res.placement, "template");
+  assert.equal(res.parentId, "sidebar-panel");
+  assert.equal(res.blockId, "llmon");
+  const pushed = res.updatedLayout.children[0].children.at(-1);
+  assert.deepEqual(pushed.size, { px: 120 });
+  assert.equal(pushed.content.mod, "llmon");
+});
+
+test("attachModToLayout maps a sidebar-panel template into a cozy sidebar-lists", () => {
+  const layout = {
+    type: "root",
+    children: [
+      { id: "sidebar-lists", type: "column", children: [{ id: "spaces", type: "block", content: { mod: "jesomi-tree" } }] },
+    ],
+  };
+  const starryTemplate = { ...cozySidebarTemplate, layout: "jesomi-starry", parentId: "sidebar-panel" };
+  const res = attachModToLayout(layout, "llmon", { templates: [starryTemplate] });
+  assert.equal(res.changed, true);
+  assert.equal(res.parentId, "sidebar-lists");
+  assert.equal(res.blockId, "llmon");
+});
+
+test("attachModToLayout falls back to sidebar-panel when no template exists", () => {
+  const res = attachModToLayout(starryLayout(), "macmon", { templates: [] });
+  assert.equal(res.changed, true);
+  assert.equal(res.parentId, "sidebar-panel");
+});
+
+test("attachModToLayout still refuses a sidebar mod when the layout has no sidebar container", () => {
+  const layout = { type: "root", children: [{ id: "panel-body", type: "stack", children: [] }] };
+  const res = attachModToLayout(layout, "llmon", { templates: [cozySidebarTemplate] });
+  assert.equal(res.changed, false);
+  assert.equal(res.reason, "container-missing");
+});
