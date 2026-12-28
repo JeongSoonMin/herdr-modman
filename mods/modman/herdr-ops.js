@@ -3155,6 +3155,61 @@ export async function syncAllLayoutsWithUpdates(layoutList, state, onProgress = 
   return { total: targets.length, synced, failed };
 }
 
+/**
+ * Install mods bundled in a layout repo's mods/ directory. Mirrors the
+ * official AGENTS.md install procedure ("copy each mod folder to mods/"):
+ * shipped mods and already-installed mods are skipped, a failed health check
+ * removes the copy, and each install is tracked in state.mods. Returns
+ * { installed, skipped, failed }.
+ */
+export async function installBundledMods(cloneDir, source, installedSha, state) {
+  const result = { installed: [], skipped: [], failed: [] };
+  const modsDir = joinPath(cloneDir, "mods");
+  if (!(await fs.exists(modsDir).catch(() => false))) return result;
+  const { shippedMods } = await readShippedRegistry();
+  const entries = (await fs.readdir(modsDir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const srcPath = joinPath(modsDir, entry.name);
+    const hasMarker = await Promise.all(["main.js", "mod.json", "link.js"].map((f) => fs.exists(joinPath(srcPath, f)).catch(() => false)));
+    if (!hasMarker.some(Boolean)) continue;
+    const modName = entry.name.replace(/[^a-zA-Z0-9_-]/g, "-");
+    if (!modName || modName === "." || modName === ".." || shippedMods.has(modName)) {
+      result.skipped.push(modName || entry.name);
+      continue;
+    }
+    const destDir = joinPath(appHome(), "mods", modName);
+    if ((await fs.exists(destDir).catch(() => false)) || (await isSymlinkPath(destDir)) || (await fs.exists(joinPath(disabledRoot(), modName)).catch(() => false))) {
+      result.skipped.push(modName);
+      continue;
+    }
+    await copyDirRecursive(srcPath, destDir, { skipIgnored: true });
+    const health = await checkModHealth(destDir);
+    if (!health.ok) {
+      await removeDirRecursive(destDir);
+      result.failed.push(modName);
+      continue;
+    }
+    if (!state.mods || typeof state.mods !== "object") state.mods = {};
+    state.mods[modName] = {
+      source: { ...source, branch: source.branch ?? null, subpath: `mods/${modName}` },
+      installedSha,
+      remoteSha: installedSha,
+      remoteCommits: [],
+      lastCheckedAt: Date.now(),
+      hashes: await hashDirectory(destDir),
+      hasBackup: false,
+      backupSha: null,
+      backupAt: null,
+      hasRecipe: false,
+      lastError: null,
+    };
+    result.installed.push(modName);
+  }
+  if (result.installed.length > 0) await saveState(state);
+  return result;
+}
+
 export async function installLayoutFromSource(rawInput, state, { chosenSubpath = null } = {}) {
   const source = await resolveSourceInput(rawInput);
   const inspection = await inspectLayoutRepo(source);
@@ -3237,12 +3292,17 @@ export async function installLayoutFromSource(rawInput, state, { chosenSubpath =
       sha: effectiveSha,
     }).catch(() => {});
 
-    // Materialize referenced assets (themes, backgrounds, previews) from the
-    // clone — installing only the layout JSON used to leave them dangling on
-    // fresh machines (magenta placeholder backdrop + default-theme fallback).
+    // Install mods bundled with the layout (mods/<name>/) — the official
+    // AGENTS.md install procedure copies each mod folder along with the layout.
+    // Previously only the layout JSON + assets landed and missing mods were
+    // just reported, leaving a half-installed window.
+    const bundled = await installBundledMods(inspection.cloneDir, { ...source, branch, subpath }, effectiveSha, state);
     const assets = await copyLayoutAssetsFromClone(parsed, inspection.cloneDir);
     const missingMods = await missingModRefsForLayout(parsed).catch(() => []);
     const bits = [`${source.owner}/${source.repo} · ${subpath}`];
+    if (bundled.installed.length > 0) bits.push(`${bundled.installed.length} bundled mod(s) installed`);
+    if (bundled.skipped.length > 0) bits.push(`${bundled.skipped.length} already installed`);
+    if (bundled.failed.length > 0) bits.push(`failed: ${bundled.failed.join(", ")}`);
     if (assets.copied.length > 0) bits.push(`${assets.copied.length} asset(s) installed`);
     if (assets.missing.length > 0) bits.push(`${assets.missing.length} asset ref(s) not in repo`);
     if (missingMods.length > 0) bits.push(`missing mods: ${missingMods.join(", ")}`);
@@ -3257,6 +3317,7 @@ export async function installLayoutFromSource(rawInput, state, { chosenSubpath =
       needsChoice: false,
       name,
       viaApi: inspection.viaApi,
+      bundled,
       assets,
       missingMods,
     };
