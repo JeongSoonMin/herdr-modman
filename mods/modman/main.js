@@ -1,6 +1,6 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, Popover } from "gpui-base";
-import { checking, closeOverlay, props, theme, window } from "herdr";
+import { checking, closeOverlay, notify, props, theme, window } from "herdr";
 import { defaultState, parentDir, saveState } from "./store.js";
 import {
   applyRemoveBinding,
