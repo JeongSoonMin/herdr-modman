@@ -28,6 +28,7 @@ export { cleanupTmpDir, openFolderInOS };
 import {
   checkRemoteUpdate,
   cloneAndInspectRepo,
+  downloadRepoViaGitHubApi,
   detectGitSource,
   fetchRepoFileBuffer,
   fetchRepoFileContent,
@@ -3009,14 +3010,26 @@ async function cloneLayoutFileViaGit(source, layoutName) {
 // the missing list and reports what is still missing.
 async function installBundledModsOnSync(source, installedSha, state) {
   const empty = { installed: [], skipped: [], failed: [] };
-  let clone = null;
+  let cloneDir = null;
   try {
-    clone = await cloneRepoViaGit(source);
-    return await installBundledMods(clone.cloneDir, source, clone.sha ?? installedSha, state);
+    try {
+      const clone = await cloneRepoViaGit(source);
+      cloneDir = clone.cloneDir;
+      return await installBundledMods(cloneDir, source, clone.sha ?? installedSha, state);
+    } catch (gitErr) {
+      // git is unavailable or the clone failed (common on Windows installs):
+      // fall back to the GitHub API checkout, like inspectLayoutRepo does.
+      // Without this the bundled mod stays missing and the layout block
+      // keeps reporting "did not load" on every resync.
+      if (!source.owner || !source.repo) throw gitErr;
+      cloneDir = joinPath(tmpRoot(), `layout-${Date.now()}-api-${Math.random().toString(36).slice(2, 8)}`);
+      const apiRes = await downloadRepoViaGitHubApi(source, cloneDir, { layoutRepo: true });
+      return await installBundledMods(cloneDir, source, apiRes.commitSha ?? installedSha, state);
+    }
   } catch {
     return empty;
   } finally {
-    if (clone) await removeDirRecursive(clone.cloneDir).catch(() => {});
+    if (cloneDir) await removeDirRecursive(cloneDir).catch(() => {});
   }
 }
 

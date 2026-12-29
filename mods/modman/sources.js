@@ -511,7 +511,14 @@ export async function checkRemoteUpdate(source, installedSha) {
   return { remoteSha, hasUpdate, commits, viaApi };
 }
 
-async function downloadRepoViaGitHubApi(source, cloneDir) {
+// Materialize a repository checkout through the GitHub API (the fallback when
+// `git clone` is unavailable, e.g. no git on PATH on Windows). Without
+// `layoutRepo`, only root files and `mods/` are fetched — enough for mod
+// installs. With `layoutRepo`, `layouts/`, `themes/`, `backgrounds/` and image
+// files are fetched too, since layout installs need the layout JSON, its
+// themes and its bundled mods; omitting `layouts/` made every git-less layout
+// install fail with "No layout JSON files were found".
+export async function downloadRepoViaGitHubApi(source, cloneDir, { layoutRepo = false } = {}) {
   const { owner, repo } = source;
   let branch = source.branch;
   if (!branch) {
@@ -551,15 +558,18 @@ async function downloadRepoViaGitHubApi(source, cloneDir) {
   const tree = Array.isArray(treeData?.tree) ? treeData.tree : [];
 
   const normSubpath = source.subpath ? normalizePath(source.subpath) : null;
+  const IMAGE_EXT = /\.(png|jpe?g|svg|webp|gif|avif)$/i;
   const blobs = tree.filter((item) => {
     if (item.type !== "blob" || !item.path) return false;
     const p = item.path;
     if (p.startsWith(".git/") || p.includes("/node_modules/") || p.startsWith("node_modules/")) return false;
     if (p === "preview.png") return false;
-    if (normSubpath) {
-      return p.startsWith(`${normSubpath}/`) || p === "keys.json" || p === "RECIPE.md";
+    if (normSubpath && (p === normSubpath || p.startsWith(`${normSubpath}/`) || p === "keys.json" || p === "RECIPE.md")) {
+      return true;
     }
-    return p.startsWith("mods/") || !p.includes("/");
+    if (!layoutRepo && normSubpath) return false;
+    return p.startsWith("mods/") || !p.includes("/")
+      || (layoutRepo && (p.startsWith("layouts/") || p.startsWith("themes/") || p.startsWith("backgrounds/") || IMAGE_EXT.test(p)));
   });
 
   await fs.mkdir(cloneDir, { recursive: true });
@@ -751,7 +761,7 @@ export async function inspectLayoutRepo(source) {
 
     if (gitCloneErr) {
       if (source.owner && source.repo) {
-        const apiRes = await downloadRepoViaGitHubApi(source, cloneDir);
+        const apiRes = await downloadRepoViaGitHubApi(source, cloneDir, { layoutRepo: true });
         commitSha = apiRes.commitSha;
         branch = apiRes.branch;
         viaApi = true;
