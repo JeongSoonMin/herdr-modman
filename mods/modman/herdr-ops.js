@@ -515,6 +515,39 @@ export function detachModFromLayout(layoutObj, modName) {
   }
 
   stripNode(clone);
+
+  // Option `set` entries are keyed by node id (e.g. panel_opacity sets
+  // `statusbar.background`). Leaving an entry behind for a removed block
+  // makes Herdr reject the whole layout on apply ("unknown node"), so prune
+  // those too and record them for restore.
+  const removedIds = [...new Set(
+    removals
+      .filter((r) => (r.kind === "block" || r.kind === "floating") && r.node?.id)
+      .map((r) => r.node.id),
+  )];
+  if (removedIds.length > 0 && clone.options && typeof clone.options === "object") {
+    for (const [option, optionDef] of Object.entries(clone.options)) {
+      const set = optionDef?.set;
+      if (!set || typeof set !== "object") continue;
+      for (const [choice, choiceSet] of Object.entries(set)) {
+        if (!choiceSet || typeof choiceSet !== "object") continue;
+        for (const nodeId of removedIds) {
+          if (Object.prototype.hasOwnProperty.call(choiceSet, nodeId)) {
+            removals.push({
+              kind: "option_set_entry",
+              option,
+              choice,
+              nodeId,
+              index: Object.keys(choiceSet).indexOf(nodeId),
+              value: cloneJson(choiceSet[nodeId]),
+            });
+            delete choiceSet[nodeId];
+          }
+        }
+      }
+    }
+  }
+
   return {
     updatedLayout: clone,
     removals,
@@ -566,6 +599,21 @@ export function restoreModToLayout(layoutObj, removals) {
         if (!alreadyPresent) {
           const idx = Math.min(Math.max(0, r.index ?? parent.floating.length), parent.floating.length);
           parent.floating.splice(idx, 0, cloneJson(r.node));
+          changed = true;
+        }
+      }
+    } else if (r.kind === "option_set_entry") {
+      const optionDef = clone.options?.[r.option];
+      if (optionDef && optionDef.set && typeof optionDef.set === "object") {
+        if (!optionDef.set[r.choice] || typeof optionDef.set[r.choice] !== "object") {
+          optionDef.set[r.choice] = {};
+        }
+        const target = optionDef.set[r.choice];
+        if (!Object.prototype.hasOwnProperty.call(target, r.nodeId)) {
+          const entries = Object.entries(target);
+          const idx = Math.min(Math.max(0, r.index ?? entries.length), entries.length);
+          entries.splice(idx, 0, [r.nodeId, cloneJson(r.value)]);
+          optionDef.set[r.choice] = Object.fromEntries(entries);
           changed = true;
         }
       }
@@ -2360,6 +2408,9 @@ export async function addModToCurrentLayout(name, state = null) {
     delete state.removals[lay.name][name];
     await saveState(state);
   }
+  // The live window keeps rendering the layout it loaded; re-switching to
+  // the same layout is what re-reads the file and shows the new block.
+  switchActiveLayout(lay.name);
   notify({
     title: `Added ${name} to ${lay.name}`,
     body: res.parentId ? `Placed as #${res.blockId} inside ${res.parentId}.` : "New block appended at the root — rearrange it in Herdr if needed.",
@@ -2388,6 +2439,9 @@ export async function removeModFromCurrentLayout(name, state = null) {
     state.removals[lay.name][name] = { id: block.node?.id ?? null, parentId: block.parentId ?? null };
     await saveState(state);
   }
+  // The live window keeps rendering the layout it loaded; re-switching to
+  // the same layout is what re-reads the file and hides the removed block.
+  switchActiveLayout(lay.name);
   notify({
     title: `Removed ${name} from ${lay.name}`,
     body: "The mod files stay installed — enable it again any time.",

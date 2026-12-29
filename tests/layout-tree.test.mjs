@@ -61,6 +61,57 @@ test("restoreModToLayout puts a detached block back at its original index", () =
   assert.deepEqual(res.updatedLayout, layout);
 });
 
+test("detach prunes option set entries for removed blocks (and restore brings them back)", () => {
+  const layout = {
+    id: "root",
+    type: "column",
+    options: {
+      panel_opacity: {
+        kind: "choice",
+        default: "75",
+        set: {
+          "55": {
+            sidebar: { background: "chrome_55" },
+            statusbar: { background: "chrome_55" },
+            panel: { background: "panel_55" },
+          },
+          "75": {
+            sidebar: { background: "chrome_75" },
+            statusbar: { background: "chrome_75" },
+            panel: { background: "panel_75" },
+          },
+        },
+      },
+      pane_gaps: {
+        kind: "choice",
+        set: { "8": { sheet: { gap: 8 } } },
+      },
+    },
+    children: [
+      { id: "sidebar", type: "block", content: { mod: "spaces" } },
+      { id: "statusbar", type: "block", size: { px: 30 }, content: { mod: "jesomi-statusbar" } },
+      { id: "main", type: "block", content: { tab: "active" } },
+    ],
+  };
+  const det = ops.detachModFromLayout(layout, "jesomi-statusbar");
+  assert.equal(det.changed, true);
+  assert.equal(det.updatedLayout.children.some((c) => c.id === "statusbar"), false);
+  // No dangling reference may survive — Herdr rejects the layout with
+  // `unknown node "statusbar"` while any option set still points at it.
+  for (const choice of Object.values(det.updatedLayout.options.panel_opacity.set)) {
+    assert.equal(choice.statusbar, undefined);
+    assert.ok(choice.sidebar && choice.panel);
+  }
+  assert.deepEqual(det.updatedLayout.options.pane_gaps, layout.options.pane_gaps);
+  assert.equal(
+    det.removals.filter((r) => r.kind === "option_set_entry" && r.option === "panel_opacity" && r.nodeId === "statusbar").length,
+    2,
+  );
+  const res = ops.restoreModToLayout(det.updatedLayout, det.removals);
+  assert.equal(res.changed, true);
+  assert.deepEqual(res.updatedLayout, layout);
+});
+
 test("restoreModToLayout skips a block that is already present", () => {
   const layout = sampleLayout(); // llmon is still in the tree
   const det = ops.detachModFromLayout(sampleLayout(), "llmon");
