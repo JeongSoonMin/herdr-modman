@@ -221,6 +221,40 @@ test("empty content from every path lists each stage's diagnosis", async () => {
   });
 });
 
+test("sync installs a newly bundled mod the layout references but the machine lacks", async () => {
+  await withHome(async (home) => {
+    writeLiveLayout(home, "jesomi-cozy");
+    // Upstream layout now mounts jesomi-statusbar, a mod added after this
+    // machine first installed the layout (the reported "did not load" case).
+    const upstream = JSON.stringify({
+      type: "root",
+      children: [{ id: "statusbar", type: "block", size: { px: 30 }, content: { mod: "jesomi-statusbar" } }],
+    });
+    const repoDir = path.join(home, "git-src-bundled");
+    makeLocalRepo(repoDir, {
+      "layouts/jesomi-cozy.json": upstream,
+      "mods/jesomi-statusbar/main.js": "export default class JesomiStatusBar {};\n",
+      "mods/jesomi-statusbar/mod.json": JSON.stringify({ place: "none", title: "Jesomi Status Bar" }),
+    });
+    mockFetch({}); // both HTTP paths throw → layout itself comes from git
+    stub.failCommands.add("herdr-app"); // health check reports missingCli (ok)
+    const state = linkedState("jesomi-cozy", repoDir);
+    await syncLayoutSource("jesomi-cozy", state);
+    assert.equal(
+      fs.readFileSync(path.join(home, "mods", "jesomi-statusbar", "main.js"), "utf8"),
+      "export default class JesomiStatusBar {};\n",
+    );
+    assert.equal(state.mods["jesomi-statusbar"].source.subpath, "mods/jesomi-statusbar");
+    assert.match(state.mods["jesomi-statusbar"].installedSha ?? "", /^[0-9a-f]{40}$/);
+    // The layout JSON itself was synced, and no clone directories linger.
+    assert.equal(JSON.parse(fs.readFileSync(path.join(home, "layouts", "jesomi-cozy.json"), "utf8")).children[0].content.mod, "jesomi-statusbar");
+    const tmpEntries = fs.existsSync(path.join(home, "data", "modman", "tmp"))
+      ? fs.readdirSync(path.join(home, "data", "modman", "tmp"))
+      : [];
+    assert.deepEqual(tmpEntries.filter((e) => e.startsWith("layout-")), []);
+  });
+});
+
 test("a clone that exits 0 without the file reports what the checkout contains", async () => {
   await withHome(async (home) => {
     writeLiveLayout(home, "jesomi-cozy");

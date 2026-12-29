@@ -2954,19 +2954,30 @@ export async function restoreLayoutBackup(layoutName, fileName, state) {
 // download" that hides the real failure. Also captures the checkout's HEAD sha
 // so a sync can establish its tracking baseline even when the GitHub API is
 // unreachable. Returns { content, sha }.
-async function cloneLayoutFileViaGit(source, layoutName) {
+// Shallow-clone a layout source and hand the caller the checkout. The caller
+// owns cleanup (removeDirRecursive on cloneDir) — sync uses the checkout to
+// install newly-bundled mods, not just to read one file out of it.
+async function cloneRepoViaGit(source) {
   if (!(await isGitAvailable().catch(() => false))) {
     throw new Error("git is not on PATH");
   }
-  const cloneDir = joinPath(tmpRoot(), `layout-${layoutName}-${Date.now()}`);
+  const cloneDir = joinPath(tmpRoot(), `layout-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  const args = ["clone", "--depth", "1"];
+  if (source.branch) args.push("--branch", source.branch);
+  args.push(source.repoUrl, cloneDir);
+  const r = await exec("git", args, { timeout: 60000 });
+  if (r.code !== 0) {
+    await removeDirRecursive(cloneDir).catch(() => {});
+    throw new Error((r.stderr || r.stdout || `git clone exited ${r.code}`).trim());
+  }
+  const headRes = await exec("git", ["rev-parse", "HEAD"], { cwd: cloneDir, timeout: 10000 }).catch(() => null);
+  const sha = headRes?.code === 0 ? String(headRes.stdout ?? "").trim().toLowerCase() : null;
+  return { cloneDir, sha: sha && /^[0-9a-f]{40}$/.test(sha) ? sha : null };
+}
+
+async function cloneLayoutFileViaGit(source, layoutName) {
+  const { cloneDir, sha } = await cloneRepoViaGit(source);
   try {
-    const args = ["clone", "--depth", "1"];
-    if (source.branch) args.push("--branch", source.branch);
-    args.push(source.repoUrl, cloneDir);
-    const r = await exec("git", args, { timeout: 60000 });
-    if (r.code !== 0) {
-      throw new Error((r.stderr || r.stdout || `git clone exited ${r.code}`).trim());
-    }
     const clonedFile = joinPath(cloneDir, source.subpath);
     if (!(await fs.exists(clonedFile).catch(() => false))) {
       const rootEntries = await fs.readdir(cloneDir).catch(() => null);
@@ -2983,11 +2994,29 @@ async function cloneLayoutFileViaGit(source, layoutName) {
     if (!text.trim()) {
       throw new Error(`${source.subpath} is in the clone but empty`);
     }
-    const headRes = await exec("git", ["rev-parse", "HEAD"], { cwd: cloneDir, timeout: 10000 }).catch(() => null);
-    const sha = headRes?.code === 0 ? String(headRes.stdout ?? "").trim().toLowerCase() : null;
-    return { content: text, sha: sha && /^[0-9a-f]{40}$/.test(sha) ? sha : null };
+    return { content: text, sha };
   } finally {
     await removeDirRecursive(cloneDir).catch(() => {});
+  }
+}
+
+// Best-effort bundled-mod install for a layout sync. Syncs used to fetch only
+// the layout JSON (+ assets), so a layout update that added a new bundled mod
+// (e.g. jesomi-statusbar) left the new block pointing at a mod that was never
+// installed on this machine — "did not load". installBundledMods only copies
+// mods that are not already installed, so existing installs are untouched.
+// A failed clone/install never fails the sync itself: the caller recomputes
+// the missing list and reports what is still missing.
+async function installBundledModsOnSync(source, installedSha, state) {
+  const empty = { installed: [], skipped: [], failed: [] };
+  let clone = null;
+  try {
+    clone = await cloneRepoViaGit(source);
+    return await installBundledMods(clone.cloneDir, source, clone.sha ?? installedSha, state);
+  } catch {
+    return empty;
+  } finally {
+    if (clone) await removeDirRecursive(clone.cloneDir).catch(() => {});
   }
 }
 
@@ -3110,12 +3139,24 @@ export async function syncLayoutSource(name, state) {
   let assetNote = "";
   try {
     const assets = await fetchLayoutAssetsFromUpstream(parsed, source);
-    const missingMods = await missingModRefsForLayout(parsed).catch(() => []);
+    let missingMods = await missingModRefsForLayout(parsed).catch(() => []);
+    // A layout update may reference a bundled mod that is not installed yet
+    // (new since this machine installed the layout). Install missing bundled
+    // mods from upstream instead of only reporting them; already-installed
+    // mods are skipped by installBundledMods.
+    if (missingMods.length > 0) {
+      const bundled = await installBundledModsOnSync(source, state.layouts[name].installedSha, state);
+      if (bundled.installed.length > 0) missingMods = await missingModRefsForLayout(parsed).catch(() => missingMods);
+      const bits = [];
+      if (bundled.installed.length > 0) bits.push(`${bundled.installed.length} bundled mod(s) installed`);
+      if (bundled.failed.length > 0) bits.push(`bundled mod(s) failed: ${bundled.failed.join(", ")}`);
+      if (bits.length > 0) assetNote = [assetNote, bits.join(" · ")].filter(Boolean).join(" · ");
+    }
     const bits = [];
     if (assets.updated.length > 0) bits.push(`${assets.updated.length} asset(s) updated`);
     if (assets.failed.length > 0) bits.push(`${assets.failed.length} asset(s) failed`);
     if (missingMods.length > 0) bits.push(`missing mods: ${missingMods.join(", ")}`);
-    if (bits.length > 0) assetNote = bits.join(" · ");
+    if (bits.length > 0) assetNote = [assetNote, bits.join(" · ")].filter(Boolean).join(" · ");
   } catch {
     // asset sync must never fail the layout sync itself
   }
