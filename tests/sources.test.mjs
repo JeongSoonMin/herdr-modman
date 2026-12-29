@@ -4,7 +4,7 @@ import { register } from "node:module";
 
 register("./herdr-hook.mjs", import.meta.url);
 const stub = await import("./herdr-stub.mjs");
-const { parseSourceInput, ghHeaders, githubAuthToken, invalidateGhTokenCache } =
+const { parseSourceInput, ghHeaders, githubAuthToken, invalidateGhTokenCache, discoverCommunityMods } =
   await import("../mods/modman/sources.js");
 
 test("ghHeaders carries a Bearer token when the GitHub CLI is logged in", async () => {
@@ -130,3 +130,44 @@ test("unsupported host is rejected", () => {
 test("empty input is rejected", () => {
   assert.throws(() => parseSourceInput(""));
 });
+test("discoverCommunityMods requests the requested page and reports the total", async () => {
+  const REAL_FETCH = globalThis.fetch;
+  stub.failCommands.add("gh");
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    calls.push(u);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        total_count: 37,
+        items: [
+          {
+            full_name: "acme/newest",
+            name: "newest",
+            description: "newest",
+            stargazers_count: 3,
+            updated_at: "2026-12-30T00:00:00Z",
+            html_url: "https://github.com/acme/newest",
+            default_branch: "main",
+            owner: { login: "acme" },
+          },
+        ],
+      }),
+    };
+  };
+  try {
+    const res = await discoverCommunityMods("", "layout", { page: 2, perPage: 20 });
+    assert.match(calls[0], /topic%3Aherdr-layout/);
+    assert.match(calls[0], /sort=updated/);
+    assert.match(calls[0], /per_page=20/);
+    assert.match(calls[0], /page=2/);
+    assert.equal(res.totalCount, 37);
+    assert.equal(res.repos[0].fullName, "acme/newest");
+    assert.equal(res.repos[0].stars, 3);
+  } finally {
+    globalThis.fetch = REAL_FETCH;
+    stub.failCommands.clear();
+  }
+  });

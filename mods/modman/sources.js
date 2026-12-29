@@ -808,24 +808,35 @@ export async function inspectLayoutRepo(source) {
   }
 }
 
-export async function discoverCommunityMods(query = "", kind = "mod") {
+export async function discoverCommunityMods(
+  query = "",
+  kind = "mod",
+  { page = 1, perPage = 20 } = {},
+) {
   const topic = kind === "layout" ? "herdr-layout" : "herdr-mod";
   const q = query.trim() ? `topic:${topic} ${query.trim()}` : `topic:${topic}`;
-  const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&sort=updated&per_page=20`;
+  // GitHub search pages 1-based, caps per_page at 100, and only indexes the
+  // first 1000 matches; later pages come back empty.
+  const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&sort=updated&per_page=${perPage}&page=${page}`;
   const res = await fetch(url, { headers: await ghHeaders() });
   if (!res.ok) {
     throw new Error(`GitHub search failed (${res.status})`);
   }
   const data = await res.json();
   const items = Array.isArray(data?.items) ? data.items : [];
-  return items.map((item) => ({
-    fullName: item.full_name,
-    owner: item.owner?.login ?? item.full_name?.split("/")[0] ?? "",
-    repo: item.name,
-    description: item.description ?? "",
-    stars: Number(item.stargazers_count ?? 0),
-    updatedAt: item.updated_at ?? null,
-    htmlUrl: item.html_url,
-    defaultBranch: item.default_branch ?? "main",
-  }));
+  return {
+    repos: items.map((item) => ({
+      fullName: item.full_name,
+      owner: item.owner?.login ?? item.full_name?.split("/")[0] ?? "",
+      repo: item.name,
+      description: item.description ?? "",
+      stars: Number(item.stargazers_count ?? 0),
+      updatedAt: item.updated_at ?? null,
+      htmlUrl: item.html_url,
+      defaultBranch: item.default_branch ?? "main",
+    })),
+    totalCount: Number(data?.total_count ?? 0),
+    page,
+    perPage,
+  };
 }

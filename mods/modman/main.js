@@ -146,6 +146,9 @@ export default class Modman extends View {
     this.installCandidates = null;
     this.discoverResults = null;
     this.discoverQuery = "";
+    this.discoverTotal = 0;
+    this.discoverPage = 1;
+    this.discoverLoadingMore = false;
     this.linkUrl = "";
     this.layoutLinkUrl = "";
     this.focusedInput = null;
@@ -974,12 +977,48 @@ export default class Modman extends View {
   onDiscover(cx) {
     const kind = this.installKind === "layout" ? "layout" : "mod";
     const topic = kind === "layout" ? "herdr-layout" : "herdr-mod";
+    this.discoverPage = 1;
+    this.discoverLoadingMore = false;
     this.runTask(cx, `Searching GitHub topic:${topic}…`, async (cx) => {
-      this.discoverResults = await discoverCommunityMods(this.discoverQuery, kind);
+      const page = await discoverCommunityMods(this.discoverQuery, kind, { page: 1, perPage: 20 });
+      this.discoverResults = page.repos;
+      this.discoverTotal = page.totalCount;
+      this.discoverPage = page.page;
       this.statusMessage = {
         level: "info",
-        text: `Found ${this.discoverResults.length} community ${kind} repository(ies).`,
+        text: page.repos.length === 0
+          ? "No repositories matched your filter."
+          : `Showing ${page.repos.length} of ${page.totalCount} community ${kind} repository(ies).`,
       };
+    });
+  }
+
+  onDiscoverMore(cx) {
+    if (this.discoverLoadingMore || !this.discoverResults || !this.discoverTotal) return;
+    if (this.discoverResults.length >= this.discoverTotal) return;
+    const kind = this.installKind === "layout" ? "layout" : "mod";
+    this.discoverLoadingMore = true;
+    this.runTask(cx, `Loading more community ${kind}…`, async (cx) => {
+      try {
+        const res = await discoverCommunityMods(this.discoverQuery, kind, {
+          page: this.discoverPage + 1,
+          perPage: 20,
+        });
+        const seen = new Set(this.discoverResults.map((r) => r.fullName));
+        this.discoverResults = [
+          ...this.discoverResults,
+          ...res.repos.filter((r) => !seen.has(r.fullName)),
+        ];
+        this.discoverTotal = res.totalCount;
+        this.discoverPage = res.page;
+        this.statusMessage = {
+          level: "info",
+          text: `Showing ${this.discoverResults.length} of ${this.discoverTotal} community ${kind} repository(ies).`,
+        };
+      }
+      finally {
+        this.discoverLoadingMore = false;
+      }
     });
   }
 
@@ -3171,7 +3210,16 @@ export default class Modman extends View {
                         )
                     )
                 )),
-          ]
+          ],
+          this.discoverResults?.length < this.discoverTotal
+            ? this.btn(
+                t,
+                "mm-disc-more",
+                this.discoverLoadingMore ? "Loading…" : `Load ${Math.min(20, this.discoverTotal - this.discoverResults.length)} more`,
+                (_e, cx) => this.onDiscoverMore(cx),
+                { disabled: this.busy || this.discoverLoadingMore },
+              )
+            : null
         )
       );
   }
