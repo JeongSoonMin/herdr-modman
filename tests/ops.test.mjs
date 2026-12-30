@@ -4,7 +4,24 @@ import { register } from "node:module";
 
 register("./herdr-hook.mjs", import.meta.url);
 const stub = await import("./herdr-stub.mjs");
-const { switchActiveLayout, checkModHealth, healthNote, attachModToLayout } = await import("../mods/modman/herdr-ops.js");
+const { switchActiveLayout, checkModHealth, healthNote, attachModToLayout, compareModsForList } = await import("../mods/modman/herdr-ops.js");
+
+test("compareModsForList puts an updated Modman first, above layout mods without updates", () => {
+  // Modman is a place:none overlay, so it is never inActiveLayout; hasUpdate
+  // must outrank inActiveLayout or a self-update never reaches the top.
+  const layoutMod = { name: "aaa-layout-mod", shipped: false, inActiveLayout: true, enabled: true, hasUpdate: false, needsSync: false };
+  const self = { name: "modman", shipped: false, inActiveLayout: false, enabled: true, hasUpdate: true, needsSync: false };
+  assert.deepEqual([layoutMod, self].sort(compareModsForList).map((m) => m.name), ["modman", "aaa-layout-mod"]);
+});
+
+test("compareModsForList ranks hasUpdate above needsSync, then layout/enabled/name", () => {
+  const syncOnly = { name: "aaa-sync", shipped: false, inActiveLayout: true, enabled: true, hasUpdate: false, needsSync: true };
+  const update = { name: "zzz-update", shipped: false, inActiveLayout: false, enabled: true, hasUpdate: true, needsSync: false };
+  const plain = { name: "mmm-plain", shipped: false, inActiveLayout: true, enabled: true, hasUpdate: false, needsSync: false };
+  assert.deepEqual([plain, syncOnly, update].sort(compareModsForList).map((m) => m.name), ["zzz-update", "aaa-sync", "mmm-plain"]);
+  const shipped = { name: "aaa-shipped", shipped: true, inActiveLayout: true, enabled: true, hasUpdate: false, needsSync: false };
+  assert.deepEqual([shipped, plain].sort(compareModsForList).map((m) => m.name), ["mmm-plain", "aaa-shipped"]);
+});
 
 test("checkModHealth reports missingCli when no herdr-app binary can run", async () => {
   // Windows installs often have no `herdr-app` CLI on PATH; the update flows must then

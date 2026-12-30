@@ -2949,7 +2949,7 @@ export default class Modman extends View {
 
     try { this.discoverInput?.release(); } catch { }
     this.discoverInput = InputState.new({
-      placeholder: `Filter topic:${layout ? "herdr-layout" : "herdr-mod"} repositories...`,
+      placeholder: `Filter by name/description, @owner, or owner/repo...`,
       value: this.discoverQuery,
     });
     this.discoverInput.on("change", (_e, cx) => {
@@ -3210,16 +3210,23 @@ export default class Modman extends View {
                         )
                     )
                 )),
+            // Bottom of the list, only while another page exists.
+            ...(this.discoverResults && this.discoverResults.length < this.discoverTotal
+              ? [
+                  h_flex()
+                    .justify_center()
+                    .child(
+                      this.btn(
+                        t,
+                        "mm-disc-more",
+                        this.discoverLoadingMore ? "Loading…" : `Load ${Math.min(20, this.discoverTotal - this.discoverResults.length)} more`,
+                        (_e, cx) => this.onDiscoverMore(cx),
+                        { disabled: this.busy || this.discoverLoadingMore },
+                      ),
+                    ),
+                ]
+              : []),
           ],
-          this.discoverResults?.length < this.discoverTotal
-            ? this.btn(
-                t,
-                "mm-disc-more",
-                this.discoverLoadingMore ? "Loading…" : `Load ${Math.min(20, this.discoverTotal - this.discoverResults.length)} more`,
-                (_e, cx) => this.onDiscoverMore(cx),
-                { disabled: this.busy || this.discoverLoadingMore },
-              )
-            : null
         )
       );
   }

@@ -808,13 +808,32 @@ export async function inspectLayoutRepo(source) {
   }
 }
 
+/**
+ * Build the GitHub repository-search query for community discovery.
+ * Free text only matches repo name/description/README — never the owner —
+ * so owner shorthand is rewritten to a qualifier: `@owner` → `user:owner`
+ * (the API resolves it for orgs too) and `owner/repo` → `repo:owner/repo`.
+ * Explicit qualifiers (`user:`, `org:`, `stars:`, …) pass through untouched.
+ */
+export function buildDiscoverQuery(query = "", kind = "mod") {
+  const topic = kind === "layout" ? "herdr-layout" : "herdr-mod";
+  const raw = String(query ?? "").trim();
+  if (!raw) return `topic:${topic}`;
+  const translated = raw.split(/\s+/).map((token) => {
+    const atOwner = /^@([A-Za-z0-9_.-]+)$/.exec(token);
+    if (atOwner) return `user:${atOwner[1]}`;
+    if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(token)) return `repo:${token}`;
+    return token;
+  });
+  return `topic:${topic} ${translated.join(" ")}`;
+}
+
 export async function discoverCommunityMods(
   query = "",
   kind = "mod",
   { page = 1, perPage = 20 } = {},
 ) {
-  const topic = kind === "layout" ? "herdr-layout" : "herdr-mod";
-  const q = query.trim() ? `topic:${topic} ${query.trim()}` : `topic:${topic}`;
+  const q = buildDiscoverQuery(query, kind);
   // GitHub search pages 1-based, caps per_page at 100, and only indexes the
   // first 1000 matches; later pages come back empty.
   const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(q)}&sort=updated&per_page=${perPage}&page=${page}`;

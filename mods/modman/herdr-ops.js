@@ -802,6 +802,18 @@ export function healthNote(health) {
   return "";
 }
 
+export function compareModsForList(a, b) {
+  // Updates surface first, above layout/enabled grouping. Modman itself is a
+  // `place: "none"` overlay, so it is almost never inActiveLayout — gating
+  // hasUpdate behind that buried self-updates below every layout mod.
+  if (a.hasUpdate !== b.hasUpdate) return a.hasUpdate ? -1 : 1;
+  if (a.needsSync !== b.needsSync) return a.needsSync ? -1 : 1;
+  if (a.shipped !== b.shipped) return a.shipped ? 1 : -1;
+  if (a.inActiveLayout !== b.inActiveLayout) return a.inActiveLayout ? -1 : 1;
+  if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+  return a.name.localeCompare(b.name);
+}
+
 export async function scanAllMods(stateInput = null) {
   const state = stateInput ?? (await loadState());
   const { shippedMods, shippedLayouts } = await readShippedRegistry();
@@ -967,14 +979,7 @@ export async function scanAllMods(stateInput = null) {
     });
   }
 
-  mods.sort((a, b) => {
-    if (a.shipped !== b.shipped) return a.shipped ? 1 : -1;
-    if (a.inActiveLayout !== b.inActiveLayout) return a.inActiveLayout ? -1 : 1;
-    if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
-    if (a.hasUpdate !== b.hasUpdate) return a.hasUpdate ? -1 : 1;
-    if (a.needsSync !== b.needsSync) return a.needsSync ? -1 : 1;
-    return a.name.localeCompare(b.name);
-  });
+  mods.sort(compareModsForList);
 
   if (stateDirty) {
     await saveState(state);

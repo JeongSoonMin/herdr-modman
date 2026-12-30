@@ -4,7 +4,7 @@ import { register } from "node:module";
 
 register("./herdr-hook.mjs", import.meta.url);
 const stub = await import("./herdr-stub.mjs");
-const { parseSourceInput, ghHeaders, githubAuthToken, invalidateGhTokenCache, discoverCommunityMods } =
+const { parseSourceInput, ghHeaders, githubAuthToken, invalidateGhTokenCache, discoverCommunityMods, buildDiscoverQuery } =
   await import("../mods/modman/sources.js");
 
 test("ghHeaders carries a Bearer token when the GitHub CLI is logged in", async () => {
@@ -130,6 +130,21 @@ test("unsupported host is rejected", () => {
 test("empty input is rejected", () => {
   assert.throws(() => parseSourceInput(""));
 });
+test("buildDiscoverQuery rewrites @owner to user: and owner/repo to repo:", () => {
+  assert.equal(buildDiscoverQuery("", "mod"), "topic:herdr-mod");
+  assert.equal(buildDiscoverQuery("@JeongSoonMin", "mod"), "topic:herdr-mod user:JeongSoonMin");
+  assert.equal(buildDiscoverQuery("JeongSoonMin/herdr-modman", "layout"), "topic:herdr-layout repo:JeongSoonMin/herdr-modman");
+  assert.equal(buildDiscoverQuery("@acme calendar", "mod"), "topic:herdr-mod user:acme calendar");
+});
+
+test("buildDiscoverQuery passes explicit qualifiers and bare keywords through", () => {
+  assert.equal(buildDiscoverQuery("user:acme stars:>10", "mod"), "topic:herdr-mod user:acme stars:>10");
+  assert.equal(buildDiscoverQuery("org:acme", "layout"), "topic:herdr-layout org:acme");
+  // A bare word is free text (name/description/README only) — it must stay
+  // bare rather than being guessed as an owner.
+  assert.equal(buildDiscoverQuery("calendar", "mod"), "topic:herdr-mod calendar");
+});
+
 test("discoverCommunityMods requests the requested page and reports the total", async () => {
   const REAL_FETCH = globalThis.fetch;
   stub.failCommands.add("gh");
