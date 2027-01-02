@@ -312,25 +312,21 @@ export async function detectGitSource(modDir) {
     const branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : null;
     const subpath = prefixRes?.code === 0 ? normalizePath(prefixRes.stdout.trim()) || null : null;
 
-    let source;
+    // Only GitHub / herdr.dev remotes are adoptable: parseSourceInput
+    // rejects other hosts (file://, other git hosts, local paths). Falling
+    // back to the raw URL would adopt an unrelated repository as this mod's
+    // source, with clone/ls-remote later pointed at it.
+    let parsed;
     try {
-      const parsed = parseSourceInput(remoteUrl);
-      source = {
-        ...parsed,
-        branch: branch || parsed.branch,
-        subpath,
-      };
+      parsed = parseSourceInput(remoteUrl);
     } catch {
-      source = {
-        repoUrl: remoteUrl,
-        webUrl: remoteUrl.replace(/\.git$/i, ""),
-        owner: null,
-        repo: null,
-        branch,
-        subpath,
-        rawInput: remoteUrl,
-      };
+      return null;
     }
+    const source = {
+      ...parsed,
+      branch: branch || parsed.branch,
+      subpath,
+    };
 
     return { source, sha, branch };
   } catch {

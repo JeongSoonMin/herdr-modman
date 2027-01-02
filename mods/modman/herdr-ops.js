@@ -2622,13 +2622,23 @@ export async function deleteLayout(name, state, { deleteOrphanMods = true, clean
   // extraction with an empty mod name only).
   const keysPath = joinPath(appHome(), "keys.json");
   if (cleanKeys) {
+    // Block ids are scoped to a layout: another layout may reuse the same id
+    // for a different block. Extracting by id alone would delete that
+    // layout's bindings, so only ids this layout alone uses are safe to
+    // match by (mod-name matches stay safe for orphans).
+    const otherBlockIds = new Set();
+    for (const l of layouts) {
+      if (l.name === name) continue;
+      for (const r of collectLayoutRefs(l.data)) if (r.id) otherBlockIds.add(r.id);
+    }
+    const uniqueIds = (modName) => (blockIdsByMod[modName] ?? []).filter((id) => !otherBlockIds.has(id));
     // One CAS read-modify-write over the whole extraction loop: a concurrent
     // keys.json edit is re-read and merged instead of being clobbered.
     await updateJsonFileCas(keysPath, {}, (cur) => {
       let data = cur;
       let changed = false;
       for (const modName of retained) {
-        const ids = blockIdsByMod[modName] ?? [];
+        const ids = uniqueIds(modName);
         if (!ids.length) continue;
         const res = extractModKeys(data, "", ids);
         if (res.changed) {
@@ -2637,7 +2647,7 @@ export async function deleteLayout(name, state, { deleteOrphanMods = true, clean
         }
       }
       for (const modName of orphans) {
-        const res = extractModKeys(data, modName, blockIdsByMod[modName] ?? []);
+        const res = extractModKeys(data, modName, uniqueIds(modName));
         if (res.changed) {
           data = res.updatedKeys;
           changed = true;

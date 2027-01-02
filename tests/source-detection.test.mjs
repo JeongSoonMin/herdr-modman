@@ -64,6 +64,22 @@ test("detectGitSource proposes the repository when the mod folder is tracked", a
   );
 });
 
+test("detectGitSource rejects non-GitHub remotes instead of adopting the raw URL", async () => {
+  await withGitResponses(
+    {
+      "git rev-parse --is-inside-work-tree": { stdout: "true\n" },
+      "git ls-files -- .": { stdout: "main.js\n" },
+      "git remote get-url origin": { stdout: "file:///somewhere/else\n" },
+      "git rev-parse HEAD": { stdout: `${SHA_A}\n` },
+      "git rev-parse --abbrev-ref HEAD": { stdout: "main\n" },
+      "git rev-parse --show-prefix": { stdout: "" },
+    },
+    async () => {
+      assert.equal(await sources.detectGitSource("/repo/mods/x"), null);
+    }
+  );
+});
+
 test("checkRemoteUpdate never falls back to a repo-wide ls-remote for a subpath source", async () => {
   stub.execCalls.length = 0;
   stub.failCommands.add("gh");
