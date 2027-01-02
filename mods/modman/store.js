@@ -441,7 +441,7 @@ export async function atomicSwapDir(stageDir, targetDir) {
     const t = psLiteral(targetDir);
     const s = psLiteral(stageDir);
     const b = psLiteral(backupDir);
-    const script = `$ErrorActionPreference = 'Stop'; try { if (Test-Path -LiteralPath ${t}) { Move-Item -LiteralPath ${t} -Destination ${b} }; try { Move-Item -LiteralPath ${s} -Destination ${t} } catch { if (Test-Path -LiteralPath ${b}) { try { Move-Item -LiteralPath ${b} -Destination ${t} } catch { } } throw } }; if (Test-Path -LiteralPath ${b}) { try { Remove-Item -LiteralPath ${b} -Recurse -Force } catch { } } } catch { Write-Error $_; exit 1 }`;
+    const script = `$ErrorActionPreference = 'Stop'; try { if (Test-Path -LiteralPath ${t}) { Move-Item -LiteralPath ${t} -Destination ${b} }; try { Move-Item -LiteralPath ${s} -Destination ${t} } catch { if (Test-Path -LiteralPath ${b}) { try { Move-Item -LiteralPath ${b} -Destination ${t} } catch { } } throw }; if (Test-Path -LiteralPath ${b}) { try { Remove-Item -LiteralPath ${b} -Recurse -Force } catch { } } } catch { Write-Error $_; exit 1 }`;
     r = await exec(
       "powershell",
       [
