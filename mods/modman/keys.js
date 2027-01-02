@@ -28,25 +28,38 @@ const MODIFIER_TOKENS = new Set(["cmd", "ctrl", "control", "alt", "option", "shi
  * already present in keys.json stays editable even when its layout/mod has since
  * been removed; brand-new targets must name something installed.
  */
+// The section's name keeps its case: a layout/mod can legitimately be named
+// with uppercase letters, and lowercasing it would break the binding.
+function hasSection(existing, section) {
+  if (existing.has(section)) return true;
+  const needle = section.toLowerCase();
+  for (const s of existing) {
+    if (String(s).toLowerCase() === needle) return true;
+  }
+  return false;
+}
+
 export function parseSectionInput(raw, known = null) {
-  const s = String(raw ?? "").trim().toLowerCase();
-  if (!s) return { ok: false, error: "Section is required — global, terminal, layout:<name> or mod:<name>." };
-  if (s === "global" || s === "terminal") return { ok: true, section: s };
-  const m = /^(layout|mod):(.+)$/.exec(s);
-  if (!m) return { ok: false, error: `Unknown section "${s}" — use global, terminal, layout:<name> or mod:<name>.` };
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return { ok: false, error: "Section is required — global, terminal, layout:<name> or mod:<name>." };
+  const lowered = trimmed.toLowerCase();
+  if (lowered === "global" || lowered === "terminal") return { ok: true, section: lowered };
+  const m = /^(layout|mod):(.+)$/.exec(trimmed);
+  if (!m) return { ok: false, error: `Unknown section "${trimmed}" — use global, terminal, layout:<name> or mod:<name>.` };
   const kind = m[1];
   const name = m[2];
-  if (!/^[a-z0-9._-]+$/.test(name)) {
+  if (!/^[A-Za-z0-9._-]+$/.test(name)) {
     return { ok: false, error: `Invalid ${kind} name "${name}" — use letters, digits, dots, dashes or underscores.` };
   }
+  const section = `${kind}:${name}`;
   const existing = known?.existing instanceof Set ? known.existing : null;
-  if (known && !(existing && existing.has(s))) {
+  if (known && !(existing && hasSection(existing, section))) {
     const pool = kind === "layout" ? known.layouts : known.mods;
     if (pool instanceof Set && !pool.has(name)) {
       return { ok: false, error: `No ${kind} named "${name}" is installed — check the spelling or install it first.` };
     }
   }
-  return { ok: true, section: s };
+  return { ok: true, section };
 }
 
 // --- Chord validation -------------------------------------------------------

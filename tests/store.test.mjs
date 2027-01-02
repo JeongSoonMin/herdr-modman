@@ -249,3 +249,49 @@ test("pendingUpdateSummary survives the save/load round trip and sanitizes junk"
   }));
   assert.deepEqual((await loadState()).settings.pendingUpdateSummary, { level: "error", text: "kept" });
 });
+
+test("atomicSwapDir preserves ignored entries from the replaced target", async () => {
+  const base = join(appHome(), "data", "modman", "swap-preserve");
+  const targetDir = join(base, "target");
+  const stageDir = join(base, "stage");
+  await fs.mkdir(join(targetDir, "node_modules"), { recursive: true });
+  await fs.writeFile(join(targetDir, ".modman.json"), "{}");
+  await fs.writeFile(join(targetDir, "node_modules", "x.js"), "x");
+  await fs.writeFile(join(targetDir, "main.js"), "// old\n");
+  await fs.mkdir(stageDir, { recursive: true });
+  await fs.writeFile(join(stageDir, "main.js"), "// new\n");
+
+  await atomicSwapDir(stageDir, targetDir);
+
+  assert.equal(await fs.readFile(join(targetDir, "main.js"), "utf8"), "// new\n");
+  assert.equal(await fs.readFile(join(targetDir, ".modman.json"), "utf8"), "{}");
+  assert.equal(await fs.readFile(join(targetDir, "node_modules", "x.js"), "utf8"), "x");
+  // The stage directory was moved, not copied.
+  assert.equal(await fs.stat(join(stageDir)).then(() => true, () => false), false);
+});
+
+test("atomicSwapDir leaves the target intact when the stage move fails", async () => {
+  const base = join(appHome(), "data", "modman", "swap-fail");
+  const targetDir = join(base, "target");
+  await fs.mkdir(targetDir, { recursive: true });
+  await fs.writeFile(join(targetDir, "main.js"), "// old\n");
+  const stageDir = join(base, "stage"); // never created: the stage move must fail
+
+  // Either the shell reports the failed move or the swap wrapper does.
+  await assert.rejects(() => atomicSwapDir(stageDir, targetDir), /No such file or directory|Swap failed/);
+  assert.equal(await fs.readFile(join(targetDir, "main.js"), "utf8"), "// old\n");
+  assert.equal(await fs.readdir(targetDir).then((e) => e.sort().join(",")), "main.js");
+});
+
+test("saveState serializes concurrent saves of the same state", async () => {
+  const state = await loadState();
+  state.mods = { first: { installedSha: "aaa" } };
+  const p1 = saveState(state);
+  // Mutate again before the queued first save runs; the second save must see
+  // the first save's committed snapshot as its CAS baseline.
+  state.mods = { first: { installedSha: "aaa" }, second: { installedSha: "bbb" } };
+  const p2 = saveState(state);
+  await Promise.all([p1, p2]);
+  const parsed = JSON.parse(await fs.readFile(join(appHome(), "data", "modman", "state.json"), "utf8"));
+  assert.deepEqual(Object.keys(parsed.mods).sort(), ["first", "second"]);
+});

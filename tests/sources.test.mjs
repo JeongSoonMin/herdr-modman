@@ -4,7 +4,7 @@ import { register } from "node:module";
 
 register("./herdr-hook.mjs", import.meta.url);
 const stub = await import("./herdr-stub.mjs");
-const { parseSourceInput, ghHeaders, githubAuthToken, invalidateGhTokenCache, discoverCommunityMods, buildDiscoverQuery } =
+const { parseSourceInput, assertSafeSubpath, ghHeaders, githubAuthToken, invalidateGhTokenCache, discoverCommunityMods, buildDiscoverQuery } =
   await import("../mods/modman/sources.js");
 
 test("ghHeaders carries a Bearer token when the GitHub CLI is logged in", async () => {
@@ -121,6 +121,18 @@ test("herdr.dev URL never yields an escaping subpath", () => {
     return;
   }
   assert.ok(!String(result.subpath ?? "").includes(".."));
+});
+
+test("shorthand rejects backslash traversal in subpath", () => {
+  // joinPath converts "\" to "/" later, so a backslash subpath must be
+  // rejected up front instead of slipping past the "/" split.
+  assert.throws(() => parseSourceInput("a/b/tree/main/..\\..\\etc"), /Invalid subpath/);
+  assert.throws(() => parseSourceInput("a/b/tree/main/mods\\..\\..\\etc"), /Invalid subpath/);
+  assert.throws(() => assertSafeSubpath("..\\escape"), /Invalid subpath/);
+  assert.throws(() => assertSafeSubpath("/etc/passwd"), /Invalid subpath/);
+  assert.throws(() => assertSafeSubpath("C:/Windows"), /Invalid subpath/);
+  assert.throws(() => assertSafeSubpath("a\0b"), /Invalid subpath/);
+  assert.equal(assertSafeSubpath("mods/x"), "mods/x");
 });
 
 test("unsupported host is rejected", () => {

@@ -14,6 +14,7 @@ import {
   joinPath,
   layoutSourcesRoot,
   loadState,
+  normalizePath,
   openFolderInOS,
   readJsonFile,
   readSymlinkTarget,
@@ -26,6 +27,7 @@ import {
 } from "./store.js";
 export { cleanupTmpDir, openFolderInOS };
 import {
+  assertSafeSubpath,
   checkRemoteUpdate,
   cloneAndInspectRepo,
   downloadRepoViaGitHubApi,
@@ -110,9 +112,13 @@ export function parseModmanMarker(obj) {
   try {
     const parsed = parseSourceInput(rawRepo.trim());
     const branch = typeof obj.branch === "string" && obj.branch.trim() ? obj.branch.trim() : parsed.branch;
-    const subpath = typeof obj.subpath === "string" && obj.subpath.trim()
+    // The marker is written from an untrusted repository/agent: validate its
+    // subpath with the same rules as a source URL (no "..", backslashes, or
+    // absolute paths) before it is ever joined onto a clone directory.
+    const rawSubpath = typeof obj.subpath === "string" && obj.subpath.trim()
       ? obj.subpath.trim().replace(/^\/+|\/+$/g, "")
-      : parsed.subpath;
+      : null;
+    const subpath = rawSubpath ? assertSafeSubpath(rawSubpath, rawSubpath) : parsed.subpath;
     const rawSha = obj.sha ?? obj.commit ?? obj.installedSha;
     const installedSha = typeof rawSha === "string" && /^[0-9a-f]{40}$/i.test(rawSha.trim())
       ? rawSha.trim().toLowerCase()
@@ -691,19 +697,38 @@ export function extractModKeys(keysObj, modName, blockIds = []) {
   return { updatedKeys: clone, stashedKeys, changed };
 }
 
+const FORBIDDEN_KEY_NAMES = new Set(["__proto__", "prototype", "constructor"]);
+const KEY_SECTION_PATTERN = /^(?:global|terminal|(?:mod|layout):[A-Za-z0-9._-]+)$/;
+const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+const isPlainObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+
+// Only string actions or {command, args?} objects are valid key bindings; this
+// is also the gate that keeps remote `keys.json` content from polluting
+// prototypes when it is merged into the user's keys.
+function sanitizeKeyAction(action) {
+  if (typeof action === "string") return action;
+  if (!isPlainObject(action) || typeof action.command !== "string" || !action.command.trim()) return null;
+  if (action.args !== undefined && !isPlainObject(action.args)) return null;
+  return cloneJson(action);
+}
+
 export function restoreModKeys(keysObj, stashedKeys) {
-  const clone = keysObj && typeof keysObj === "object" ? cloneJson(keysObj) : {};
+  const clone = isPlainObject(keysObj) ? cloneJson(keysObj) : {};
   const skippedConflicts = [];
   let changed = false;
 
-  for (const [section, bindings] of Object.entries(stashedKeys ?? {})) {
-    if (!bindings || typeof bindings !== "object") continue;
-    if (!clone[section] || typeof clone[section] !== "object") {
+  for (const [section, bindings] of Object.entries(isPlainObject(stashedKeys) ? stashedKeys : {})) {
+    if (FORBIDDEN_KEY_NAMES.has(section) || !KEY_SECTION_PATTERN.test(section)) continue;
+    if (!isPlainObject(bindings)) continue;
+    if (!hasOwn(clone, section) || !isPlainObject(clone[section])) {
       clone[section] = {};
     }
-    for (const [chord, action] of Object.entries(bindings)) {
-      if (clone[section][chord] === undefined) {
-        clone[section][chord] = cloneJson(action);
+    for (const [chord, rawAction] of Object.entries(bindings)) {
+      if (FORBIDDEN_KEY_NAMES.has(chord) || !chord) continue;
+      const action = sanitizeKeyAction(rawAction);
+      if (action === null) continue;
+      if (!hasOwn(clone[section], chord)) {
+        clone[section][chord] = action;
         changed = true;
       } else {
         skippedConflicts.push({ section, chord, existing: clone[section][chord], incoming: action });
@@ -1461,7 +1486,7 @@ export async function updateMod(name, state, { force = false } = {}) {
         if (newest) {
           const rollbackStage = joinPath(tmpRoot(), `rollback-${Date.now()}`);
           try {
-            await copyDirRecursive(joinPath(backupsRoot(), name, newest.dirName), rollbackStage, { skipIgnored: true });
+            await copyBackupDirToStage(joinPath(backupsRoot(), name, newest.dirName), rollbackStage);
             await atomicSwapDir(rollbackStage, modDir);
             rolledBack = true;
           } catch (stageErr) {
@@ -1752,7 +1777,7 @@ export async function createModBackup(name, { sha = null, legacyTs = null } = {}
   }
 
   const destDir = joinPath(root, dirName);
-  await copyDirRecursive(srcDir, destDir, { skipIgnored: true });
+  await copyDirRecursive(srcDir, destDir, { skipIgnored: false });
   // The tracking sidecar is excluded from hashes (IGNORED_NAMES) but must survive in
   // the backup: with a corrupt or quarantined state.json, a restore that brings
   // .modman.json back is what lets Modman re-adopt the mod automatically.
@@ -1764,6 +1789,15 @@ export async function createModBackup(name, { sha = null, legacyTs = null } = {}
   await writeJsonFile(joinPath(destDir, ".modman-snapshot.json"), { ts, sha: fullSha, label }).catch(() => {});
   await pruneModBackups(name).catch(() => {});
   return { kind: "snapshot", dirName, ts, sha: fullSha, label };
+}
+
+// Copy a backup directory into a staging dir for install/restore/rollback.
+// The tracking sidecar .modman.json must come along (restores re-adopt the
+// mod), but the .modman-snapshot.json metadata is internal to backups and
+// must not end up in the live mod directory.
+async function copyBackupDirToStage(srcDir, stageDir) {
+  await copyDirRecursive(srcDir, stageDir, { skipIgnored: false });
+  await fs.unlink(joinPath(stageDir, ".modman-snapshot.json")).catch(() => {});
 }
 
 // Resolves the directory whose content must replace the live mod for an entry.
@@ -1814,7 +1848,7 @@ async function resolveBackupSourceDir(name, entry) {
   for (const e of flatEntries) {
     const src = joinPath(root, e.name);
     if (e.isDirectory()) {
-      await copyDirRecursive(src, joinPath(stageDir, e.name), { skipIgnored: true });
+      await copyDirRecursive(src, joinPath(stageDir, e.name), { skipIgnored: false });
     } else {
       await fs.writeFile(joinPath(stageDir, e.name), await fs.readFile(src));
     }
@@ -1862,7 +1896,7 @@ export async function restoreModBackup(name, entry, state) {
       const health = await checkModHealth(srcDir);
       const hashed = await hashDirectory(srcDir);
       const stageDir = joinPath(tmpRoot(), `stage-rb-${Date.now()}`);
-      await copyDirRecursive(srcDir, stageDir, { skipIgnored: true });
+      await copyBackupDirToStage(srcDir, stageDir);
 
       state.mods[name] = {
         ...meta,
@@ -1894,7 +1928,7 @@ export async function restoreModBackup(name, entry, state) {
     // Stage outside mods/ and swap atomically — same guarantee as the self-mod path above.
     const stageDir = joinPath(tmpRoot(), `stage-rb-${Date.now()}`);
     try {
-      await copyDirRecursive(srcDir, stageDir, { skipIgnored: true });
+      await copyBackupDirToStage(srcDir, stageDir);
       await atomicSwapDir(stageDir, modDir);
     } catch (err) {
       await removeDirRecursive(stageDir).catch(() => {});
@@ -2078,7 +2112,7 @@ export async function disableMod(name, state) {
     } else {
       await fs.mkdir(disabledRoot(), { recursive: true });
       await removeDirRecursive(disDir);
-      await copyDirRecursive(modDir, disDir, { skipIgnored: true });
+      await copyDirRecursive(modDir, disDir, { skipIgnored: false });
       await removeDirRecursive(modDir);
     }
   } catch (err) {
@@ -2087,7 +2121,7 @@ export async function disableMod(name, state) {
     // then undo the layouts, keys and state record.
     try {
       if (!linked && (await fs.exists(disDir).catch(() => false))) {
-        await copyDirRecursive(disDir, modDir, { skipIgnored: true });
+        await copyDirRecursive(disDir, modDir, { skipIgnored: false });
         await removeDirRecursive(disDir).catch(() => { });
       } else if (linked && symlinkTarget) {
         await exec("ln", ["-s", symlinkTarget, modDir]).catch(() => { });
@@ -2123,7 +2157,7 @@ export async function enableMod(name, state) {
     if (!(await fs.exists(disDir).catch(() => false))) {
       throw new Error(`Disabled copy for "${name}" not found.`);
     }
-    await copyDirRecursive(disDir, destDir, { skipIgnored: true });
+    await copyDirRecursive(disDir, destDir, { skipIgnored: false });
     await removeDirRecursive(disDir);
   }
 
@@ -2984,7 +3018,12 @@ async function cloneRepoViaGit(source) {
 async function cloneLayoutFileViaGit(source, layoutName) {
   const { cloneDir, sha } = await cloneRepoViaGit(source);
   try {
-    const clonedFile = joinPath(cloneDir, source.subpath);
+    const safeSubpath = assertSafeSubpath(source.subpath, source.subpath);
+    if (!safeSubpath) throw new Error("Layout source has no subpath.");
+    const clonedFile = joinPath(cloneDir, safeSubpath);
+    if (!normalizePath(clonedFile).startsWith(`${normalizePath(cloneDir)}/`)) {
+      throw new Error(`Invalid subpath "${source.subpath}": path escapes the clone directory.`);
+    }
     if (!(await fs.exists(clonedFile).catch(() => false))) {
       const rootEntries = await fs.readdir(cloneDir).catch(() => null);
       throw new Error(
@@ -3305,7 +3344,10 @@ export async function installBundledMods(cloneDir, source, installedSha, state) 
     }
     if (!state.mods || typeof state.mods !== "object") state.mods = {};
     state.mods[modName] = {
-      source: { ...source, branch: source.branch ?? null, subpath: `mods/${modName}` },
+      // The recorded subpath must be the real directory path in the repo,
+      // not the sanitized mod name (they differ when the folder name has
+      // characters the sanitize step replaces).
+      source: { ...source, branch: source.branch ?? null, subpath: `mods/${entry.name}` },
       installedSha,
       remoteSha: installedSha,
       remoteCommits: [],

@@ -200,15 +200,58 @@ export function parseSourceInput(raw) {
 }
 
 // Subpaths are joined onto the clone directory, so reject anything that could escape it.
+// Backslashes are treated as separators (joinPath converts them), so they must be
+// normalized BEFORE splitting — otherwise "..\\..\\etc" slips past the segment check.
+/**
+ * @param {string|null} subpath
+ * @param {string} [rawInput]
+ * @returns {string|null} normalized forward-slash path, or null when empty
+ */
+export function assertSafeSubpath(subpath, rawInput = subpath) {
+  if (subpath === undefined || subpath === null || subpath === "") return null;
+  const raw = String(subpath);
+  if (raw.includes("\0")) {
+    throw new Error(`Invalid subpath in "${rawInput}": path contains a NUL byte.`);
+  }
+  const normalized = raw.replace(/\\/g, "/");
+  if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
+    throw new Error(`Invalid subpath in "${rawInput}": path must be relative.`);
+  }
+  const segments = normalized.split("/");
+  if (segments.some((s) => s === "" || s === "." || s === "..")) {
+    throw new Error(`Invalid subpath in "${rawInput}": path segments must not be empty, ".", or "..".`);
+  }
+  return segments.join("/");
+}
+
 /**
  * @param {string|null} subpath
  * @param {string} rawInput
  */
 function validateSubpath(subpath, rawInput) {
-  if (!subpath) return;
-  const segments = String(subpath).split("/");
-  if (segments.some((s) => s === "" || s === "." || s === "..")) {
-    throw new Error(`Invalid subpath in "${rawInput}": path segments must not be empty, ".", or "..".`);
+  assertSafeSubpath(subpath, rawInput);
+}
+
+// Resolve a validated relative path under baseDir and prove the result cannot
+// escape it (defense in depth on top of assertSafeSubpath).
+function resolveInside(baseDir, relPath, rawInput = relPath) {
+  const safeRel = assertSafeSubpath(relPath, rawInput);
+  if (!safeRel) throw new Error(`Invalid empty path in "${rawInput}".`);
+  const base = normalizePath(baseDir);
+  const abs = normalizePath(joinPath(base, safeRel));
+  if (!abs.startsWith(`${base}/`)) {
+    throw new Error(`Invalid subpath in "${rawInput}": path escapes the target directory.`);
+  }
+  return abs;
+}
+
+// Validate a path coming from a GitHub tree entry (arbitrary depth, may be
+// nested). Returns the normalized path or null when it could escape the clone.
+function safeTreePath(p) {
+  try {
+    return assertSafeSubpath(p, p);
+  } catch {
+    return null;
   }
 }
 
@@ -557,20 +600,25 @@ export async function downloadRepoViaGitHubApi(source, cloneDir, { layoutRepo = 
   }
   const tree = Array.isArray(treeData?.tree) ? treeData.tree : [];
 
-  const normSubpath = source.subpath ? normalizePath(source.subpath) : null;
+  const safeSubpath = source.subpath ? assertSafeSubpath(source.subpath, source.subpath) : null;
+  const normSubpath = safeSubpath ? normalizePath(safeSubpath) : null;
   const IMAGE_EXT = /\.(png|jpe?g|svg|webp|gif|avif)$/i;
-  const blobs = tree.filter((item) => {
-    if (item.type !== "blob" || !item.path) return false;
-    const p = item.path;
-    if (p.startsWith(".git/") || p.includes("/node_modules/") || p.startsWith("node_modules/")) return false;
-    if (p === "preview.png") return false;
-    if (normSubpath && (p === normSubpath || p.startsWith(`${normSubpath}/`) || p === "keys.json" || p === "RECIPE.md")) {
-      return true;
+  const blobs = [];
+  for (const item of tree) {
+    if (item.type !== "blob" || !item.path) continue;
+    // A tree path is attacker-controlled JSON: reject backslashes, "..",
+    // absolute paths and drive prefixes before it is ever joined onto cloneDir.
+    const p = safeTreePath(item.path);
+    if (!p) {
+      throw new Error(`GitHub API tree contained an unsafe path: ${JSON.stringify(String(item.path)).slice(0, 120)}`);
     }
-    if (!layoutRepo && normSubpath) return false;
-    return p.startsWith("mods/") || !p.includes("/")
-      || (layoutRepo && (p.startsWith("layouts/") || p.startsWith("themes/") || p.startsWith("backgrounds/") || IMAGE_EXT.test(p)));
-  });
+    if (p.startsWith(".git/") || p.includes("/node_modules/") || p.startsWith("node_modules/")) continue;
+    if (p === "preview.png") continue;
+    const keep = (normSubpath && (p === normSubpath || p.startsWith(`${normSubpath}/`) || p === "keys.json" || p === "RECIPE.md"))
+      || (!(normSubpath && !layoutRepo) && (p.startsWith("mods/") || !p.includes("/")
+        || (layoutRepo && (p.startsWith("layouts/") || p.startsWith("themes/") || p.startsWith("backgrounds/") || IMAGE_EXT.test(p)))));
+    if (keep) blobs.push({ ...item, path: p });
+  }
 
   await fs.mkdir(cloneDir, { recursive: true });
   const concurrency = 5;
@@ -591,7 +639,7 @@ export async function downloadRepoViaGitHubApi(source, cloneDir, { layoutRepo = 
       const bytes = blobData?.encoding === "base64"
         ? Buffer.from(content, "base64")
         : Buffer.from(String(blobData?.content ?? ""), "utf8");
-      const dest = joinPath(cloneDir, blob.path);
+      const dest = resolveInside(cloneDir, blob.path);
       await fs.mkdir(parentDir(dest), { recursive: true });
       await fs.writeFile(dest, bytes);
     }
@@ -664,7 +712,7 @@ export async function cloneAndInspectRepo(source, targetModName = null) {
 
     const candidates = [];
     if (source.subpath) {
-      const absPath = joinPath(cloneDir, source.subpath);
+      const absPath = resolveInside(cloneDir, source.subpath);
       if (!(await fs.exists(absPath).catch(() => false))) {
         throw new Error(`Subpath "${source.subpath}" was not found in repository.`);
       }
@@ -773,7 +821,7 @@ export async function inspectLayoutRepo(source) {
     const candidates = [];
     if (source.subpath) {
       // Explicit path: must point at a .json layout file.
-      const absPath = joinPath(cloneDir, source.subpath);
+      const absPath = resolveInside(cloneDir, source.subpath);
       if (!(await fs.exists(absPath).catch(() => false))) {
         throw new Error(`Subpath "${source.subpath}" was not found in repository.`);
       }

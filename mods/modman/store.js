@@ -335,31 +335,43 @@ export async function loadState() {
   return state;
 }
 
+let stateSaveTail = Promise.resolve();
+
 export async function saveState(state) {
-  await fs.mkdir(dataRoot(), { recursive: true });
-  const payload = {
-    version: 1,
-    mods: state?.mods ?? {},
-    layouts: state?.layouts && typeof state.layouts === "object" ? state.layouts : {},
-    disabled: state?.disabled ?? {},
-    removals: state?.removals && typeof state.removals === "object" ? state.removals : {},
-    settings: {
-      ...defaultSettings(),
-      ...(state?.settings ?? {}),
-    },
-  };
-  const text = `${JSON.stringify(payload, null, 2)}\n`;
-  // CAS against the raw snapshot this state was loaded with (null: the file must
-  // still be absent). A conflict means another writer committed in between — fail
-  // loudly instead of dropping their tracking changes.
-  const expected = state?.[RAW_KEY] ?? null;
-  try {
-    await writeTextFile(statePath(), text, expected);
-  } catch (err) {
-    throw new Error(`state.json changed on disk since Modman loaded it (${String(err?.message ?? err)}). This save was skipped to avoid clobbering the other change — reload and retry.`);
-  }
-  // Remember the new snapshot (non-enumerable) so the next save CASes against it.
-  try { Object.defineProperty(state, RAW_KEY, { value: text, enumerable: false, writable: true, configurable: true }); } catch { }
+  // Serialized saves: several workers can mutate the same state object
+  // (checkUpdatesForMods + checkUpdatesForLayouts in Check All). Each queued
+  // save reads the committed RAW snapshot right before writing, so chained
+  // saves of the same state see the previous writer's text and the CAS passes
+  // instead of failing on a stale baseline.
+  const task = stateSaveTail.then(async () => {
+    const payload = {
+      version: 1,
+      mods: state?.mods ?? {},
+      layouts: state?.layouts && typeof state.layouts === "object" ? state.layouts : {},
+      disabled: state?.disabled ?? {},
+      removals: state?.removals && typeof state.removals === "object" ? state.removals : {},
+      settings: {
+        ...defaultSettings(),
+        ...(state?.settings ?? {}),
+      },
+    };
+    const text = `${JSON.stringify(payload, null, 2)}\n`;
+    // CAS against the raw snapshot this state was loaded with (null: the file
+    // must still be absent). A conflict means another writer committed in
+    // between — fail loudly instead of dropping their tracking changes.
+    const expected = state?.[RAW_KEY] ?? null;
+    await fs.mkdir(dataRoot(), { recursive: true });
+    try {
+      await writeTextFile(statePath(), text, expected);
+    } catch (err) {
+      throw new Error(`state.json changed on disk since Modman loaded it (${String(err?.message ?? err)}). This save was skipped to avoid clobbering the other change — reload and retry.`);
+    }
+    // Remember the new snapshot (non-enumerable) so the next save CASes
+    // against it.
+    try { Object.defineProperty(state, RAW_KEY, { value: text, enumerable: false, writable: true, configurable: true }); } catch { }
+  });
+  stateSaveTail = task.then(() => {}, () => {});
+  return task;
 }
 
 export async function cleanupTmpDir() {
@@ -375,31 +387,82 @@ export async function cleanupTmpDir() {
   }
 }
 
+// Copy the ignored housekeeping entries (.modman.json, .git, node_modules,
+// jsconfig.json, gpui-kit.d.ts, herdr.d.ts) from `fromDir` into `toDir` for
+// names that are not already present. Used before a directory swap so a
+// replace never silently drops entries the mod's own tooling left behind.
+export async function preserveIgnoredEntries(fromDir, toDir) {
+  if (!(await fs.exists(fromDir).catch(() => false))) return;
+  let entries;
+  try {
+    entries = await fs.readdir(fromDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.name === ".DS_Store" || !IGNORED_NAMES.has(entry.name)) continue;
+    const src = joinPath(fromDir, entry.name);
+    if (!(await fs.exists(src).catch(() => false))) continue;
+    const dest = joinPath(toDir, entry.name);
+    if (await fs.exists(dest).catch(() => false)) continue;
+    try {
+      if (entry.isDirectory()) {
+        await copyDirRecursive(src, dest, { skipIgnored: false });
+      } else {
+        const bytes = await fs.readFile(src);
+        await fs.writeFile(dest, bytes);
+      }
+    } catch {
+      // Best effort: a swap must not fail because one leftover entry is unreadable.
+    }
+  }
+}
+
 export async function atomicSwapDir(stageDir, targetDir) {
   assertSafeAppSubpath(stageDir);
   assertSafeAppSubpath(targetDir);
+  // The swap replaces targetDir with stageDir; carry over the ignored
+  // housekeeping entries from the replaced directory so they survive.
+  await preserveIgnoredEntries(targetDir, stageDir);
+  // Move the old target aside first, and move it back if the stage move
+  // fails — so a failed swap leaves the live directory intact instead of
+  // deleting it and then failing (the old rm-then-mv left no target at all
+  // when the move failed).
+  const backupDir = joinPath(tmpRoot(), `swap-old-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+  await fs.mkdir(tmpRoot(), { recursive: true }).catch(() => {});
   let r;
   if (window()?.platform === "windows") {
     // `powershell -Command` never populates $args from trailing argv — extra tokens are
-    // concatenated into the command text — so both paths must be embedded in the script
-    // itself as single-quoted literals ('' escapes an inner quote). The try/catch with an
-    // explicit exit keeps a failed Remove-Item (locked files are common on Windows) from
-    // falling through to Move-Item, which would nest the stage dir inside the target
-    // instead of replacing it. Slashes become backslashes for canonical Win32 paths.
+    // concatenated into the command text — so all three paths must be embedded in the
+    // script itself as single-quoted literals ('' escapes an inner quote). The target
+    // is moved to the backup first; if the stage move fails, the backup is moved back.
+    // Slashes become backslashes for canonical Win32 paths.
     const psLiteral = (p) => `'${String(p).replace(/\//g, "\\").replace(/'/g, "''")}'`;
     const t = psLiteral(targetDir);
     const s = psLiteral(stageDir);
+    const b = psLiteral(backupDir);
+    const script = `$ErrorActionPreference = 'Stop'; try { if (Test-Path -LiteralPath ${t}) { Move-Item -LiteralPath ${t} -Destination ${b} }; try { Move-Item -LiteralPath ${s} -Destination ${t} } catch { if (Test-Path -LiteralPath ${b}) { try { Move-Item -LiteralPath ${b} -Destination ${t} } catch { } } throw } }; if (Test-Path -LiteralPath ${b}) { try { Remove-Item -LiteralPath ${b} -Recurse -Force } catch { } } } catch { Write-Error $_; exit 1 }`;
     r = await exec(
       "powershell",
       [
         "-NoProfile",
         "-Command",
-        `$ErrorActionPreference = 'Stop'; try { if (Test-Path -LiteralPath ${t}) { Remove-Item -LiteralPath ${t} -Recurse -Force }; Move-Item -LiteralPath ${s} -Destination ${t} } catch { Write-Error $_; exit 1 }`,
+        script,
       ],
       { timeout: 15000 }
     );
   } else {
-    r = await exec("sh", ["-c", 'rm -rf "$1" && mv "$2" "$1"', "modman-swap", targetDir, stageDir], {
+    const shScript = [
+      'set -e',
+      'target="$1"; stage="$2"; backup="$3"; had=0',
+      'if [ -e "$target" ] || [ -L "$target" ]; then',
+      '  mv "$target" "$backup" || exit 1',
+      '  had=1',
+      'fi',
+      'mv "$stage" "$target" || { if [ "$had" = 1 ]; then mv "$backup" "$target" || true; fi; exit 1; }',
+      'if [ "$had" = 1 ]; then rm -rf "$backup" || true; fi',
+    ].join("\n");
+    r = await exec("sh", ["-c", shScript, "modman-swap", targetDir, stageDir, backupDir], {
       timeout: 15000,
     });
   }

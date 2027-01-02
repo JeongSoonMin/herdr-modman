@@ -19,7 +19,7 @@ test("parseSectionInput accepts global/terminal and validates layout:/mod: targe
   assert.deepEqual(keys.parseSectionInput("  Terminal "), { ok: true, section: "terminal" });
 
   const known = {
-    layouts: new Set(["jesomi-cozy"]),
+    layouts: new Set(["jesomi-cozy", "Jesomi-Cozy"]),
     mods: new Set(["modman"]),
     existing: new Set(["layout:gone-away"]), // present in keys.json but no longer installed
   };
@@ -27,6 +27,10 @@ test("parseSectionInput accepts global/terminal and validates layout:/mod: targe
   assert.deepEqual(keys.parseSectionInput("mod:modman", known), { ok: true, section: "mod:modman" });
   // A stale section stays editable even though its layout/mod is gone.
   assert.deepEqual(keys.parseSectionInput("layout:gone-away", known), { ok: true, section: "layout:gone-away" });
+
+  // A layout/mod name keeps its case when the section is echoed back.
+  assert.deepEqual(keys.parseSectionInput("layout:Jesomi-Cozy", known), { ok: true, section: "layout:Jesomi-Cozy" });
+  assert.equal(keys.parseSectionInput("mod:NoSuch-Mod", known).ok, false);
 
   assert.equal(keys.parseSectionInput("", known).ok, false);
   assert.match(keys.parseSectionInput("foo", known).error, /Unknown section/);

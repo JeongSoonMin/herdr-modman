@@ -238,6 +238,27 @@ test("restoreModKeys puts bindings back and skips chords the user rebound", () =
   assert.equal(conflict.skippedConflicts[0].section, "global");
 });
 
+test("restoreModKeys rejects prototype-pollution and malformed remote keys.json content", () => {
+  const polluted = JSON.parse('{"__proto__":{"polluted":"yes"}}');
+  const res = ops.restoreModKeys({ global: { "cmd-t": "tab.new" } }, polluted);
+  assert.equal(({}).polluted, undefined);
+  assert.equal(res.changed, false);
+  assert.equal(res.updatedKeys.global["cmd-t"], "tab.new");
+
+  // Forbidden section/chord names, bad actions and array sections are skipped.
+  const nasty = JSON.parse('{"mod:x":{"__proto__":"mod.open:x","constructor":{"command":"mod.open:x"},"cmd-k":"mod.open:x"},"global":{"cmd-k":123,"cmd-j":{"command":"mod.open:x"},"cmd-l":"mod.open:x"},"toString":{"a":"b"},"mod:a b":{"x":"y"}}');
+  const res2 = ops.restoreModKeys({}, nasty);
+  assert.equal(({}).polluted, undefined);
+  assert.equal(Object.keys(res2.updatedKeys).sort().join(","), "global,mod:x");
+  assert.deepEqual(res2.updatedKeys["mod:x"], { "cmd-k": "mod.open:x" });
+  assert.deepEqual(res2.updatedKeys.global, { "cmd-j": { command: "mod.open:x" }, "cmd-l": "mod.open:x" });
+
+  // Inherited Object.prototype names are not treated as existing bindings.
+  const res3 = ops.restoreModKeys({}, { global: { toString: "mod.open:x" } });
+  assert.equal(res3.changed, true);
+  assert.equal(res3.updatedKeys.global.toString, "mod.open:x");
+});
+
 test("parseModmanMarker accepts repo/url/branch/subpath/sha variants and rejects junk", () => {
   const m1 = ops.parseModmanMarker({ repo: "owner/repo", sha: SHA_40.toUpperCase() });
   assert.equal(m1.source.repo, "repo");
@@ -250,6 +271,10 @@ test("parseModmanMarker accepts repo/url/branch/subpath/sha variants and rejects
   assert.equal(ops.parseModmanMarker(null), null);
   assert.equal(ops.parseModmanMarker({ branch: "main" }), null); // no repo/url
   assert.equal(ops.parseModmanMarker({ repo: "   " }), null);
+  // Untrusted marker subpaths must not escape the clone directory.
+  assert.equal(ops.parseModmanMarker({ repo: "o/r", subpath: "../../etc" }), null);
+  assert.equal(ops.parseModmanMarker({ repo: "o/r", subpath: "..\\..\\etc" }), null);
+  assert.equal(ops.parseModmanMarker({ repo: "o/r", subpath: "C:/Windows" }), null);
 });
 
 test("AGENTS.local.md sync block upsert keeps the person's notes and removes cleanly", () => {
